@@ -35,6 +35,159 @@ class Motor:
     model: str
 
 
+class RobstrideATSerialBus:
+    """Serial bus using Robstride's proprietary ``AT`` frame protocol.
+
+    The Robstride USB-CAN adapter speaks a custom binary framing protocol
+    over UART — *not* the standard SLCAN / LAWICEL ASCII protocol that
+    ``python-can``'s ``slcan`` interface uses.
+
+    Frame layout (17 bytes for a full 8-byte payload)::
+
+        offset  0-1   header          b"AT"
+        offset  2-5   raw_id (be32)   ((can_id_29bit & 0x1FFFFFFF) << 3) | 0x04
+        offset  6     dlc             data length (0-8)
+        offset  7-14  data            0-8 bytes (padded to 8 in practice)
+        offset 15-16  tail            b"\\r\\n"
+
+    This class mimics the small subset of the ``can.BusABC`` surface that
+    ``RobstrideBus`` relies on (``send``, ``recv``, ``shutdown``), so it can
+    be used as a drop-in when ``interface="robstride_at"``.
+    """
+
+    FRAME_HEADER = b"\x41\x54"  # "AT"
+    FRAME_TAIL = b"\x0d\x0a"    # "\r\n"
+    _EXT_FLAG = 0x04  # bit2 set in low 3 bits of raw_id → extended frame
+
+    def __init__(
+        self,
+        channel: str,
+        tty_baudrate: int = 921600,
+        timeout: float = 1.0,
+        **kwargs,
+    ) -> None:
+        self.channel = channel
+        self.tty_baudrate = tty_baudrate
+        self.timeout = timeout
+        self._serial = None
+        self._buffer = bytearray()
+
+    # -------------------------------------------------- open / close
+    def _open(self) -> None:
+        import serial  # lazy import so simulator users don't need pyserial
+
+        self._serial = serial.Serial(
+            port=self.channel,
+            baudrate=self.tty_baudrate,
+            timeout=self.timeout,
+            write_timeout=self.timeout,
+        )
+        # Give the adapter a moment to settle after the port is opened.
+        time.sleep(0.1)
+        self._serial.reset_input_buffer()
+        self._serial.reset_output_buffer()
+
+    @staticmethod
+    def _encode_raw_id(arb_id: int) -> bytes:
+        # Ensure Python native int — numpy.int64 has no to_bytes().
+        arb_id = int(arb_id)
+        raw_id = ((arb_id & 0x1FFFFFFF) << 3) | RobstrideATSerialBus._EXT_FLAG
+        return raw_id.to_bytes(4, "big")
+
+    @staticmethod
+    def _decode_raw_id(raw_id_bytes: bytes) -> int:
+        raw_id = int.from_bytes(raw_id_bytes, "big")
+        return (raw_id >> 3) & 0x1FFFFFFF
+
+    def _encode_frame(self, msg: "can.Message") -> bytes:
+        data = bytes(msg.data)
+        # Robstride expects a fixed 8-byte data field (17-byte frame total).
+        if len(data) < 8:
+            data = data + b"\x00" * (8 - len(data))
+        elif len(data) > 8:
+            data = data[:8]
+        dlc = len(data)
+        raw_id = self._encode_raw_id(msg.arbitration_id)
+        return self.FRAME_HEADER + raw_id + bytes([dlc]) + data + self.FRAME_TAIL
+
+    def _decode_frame(self, frame: bytes) -> "can.Message | None":
+        # Minimum: 2 (header) + 4 (id) + 1 (dlc) + 2 (tail) = 9 bytes
+        if len(frame) < 9:
+            return None
+        if not frame.startswith(self.FRAME_HEADER) or not frame.endswith(self.FRAME_TAIL):
+            return None
+        raw_id_bytes = frame[2:6]
+        dlc = frame[6]
+        data = frame[7:7 + dlc]
+        arb_id = self._decode_raw_id(raw_id_bytes)
+        return can.Message(
+            arbitration_id=arb_id,
+            is_extended_id=True,
+            dlc=dlc,
+            data=data,
+        )
+
+    # -------------------------------------------------- BusABC-compatible API
+    def send(self, msg: "can.Message", timeout: float | None = None) -> None:
+        if self._serial is None:
+            raise RuntimeError("Serial port is not open")
+        frame = self._encode_frame(msg)
+        self._serial.write(frame)
+        self._serial.flush()
+
+    def recv(self, timeout: float | None = None) -> "can.Message | None":
+        if self._serial is None:
+            return None
+
+        deadline = None
+        if timeout is not None:
+            deadline = time.time() + timeout
+
+        while True:
+            # Try to extract a complete frame from the buffer first.
+            tail_idx = self._buffer.find(self.FRAME_TAIL)
+            if tail_idx != -1:
+                frame_end = tail_idx + len(self.FRAME_TAIL)
+                frame = bytes(self._buffer[:frame_end])
+                del self._buffer[:frame_end]
+                if frame.startswith(self.FRAME_HEADER):
+                    msg = self._decode_frame(frame)
+                    if msg is not None:
+                        return msg
+                # Otherwise: garbage between frames — skip and continue.
+                continue
+
+            # Need more bytes from the serial port.
+            remaining = 1.0
+            if deadline is not None:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return None
+            self._serial.timeout = min(remaining, 0.2)
+            chunk = self._serial.read(64)
+            if not chunk:
+                # Serial read timed out without new data.
+                if deadline is not None and time.time() >= deadline:
+                    return None
+                continue
+            self._buffer.extend(chunk)
+
+    def shutdown(self) -> None:
+        if self._serial is not None:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
+        self._buffer.clear()
+
+    def flush_input(self) -> None:
+        """Discard any pending data in the serial receive buffer."""
+        self._buffer.clear()
+        if self._serial is not None:
+            self._serial.reset_input_buffer()
+
+
 class RobstrideBus:
     """
     A RobstrideBus allows to efficiently read and write to the attached motors.
@@ -45,11 +198,22 @@ class RobstrideBus:
         motors: dict[str, Motor],
         calibration: dict[str, dict] | None = None,
         bitrate: int = 1000000,
+        interface: str = "socketcan",
+        tty_baudrate: int = 921600,
     ):
         self.channel = channel
         self.motors = motors
         self.calibration = calibration
         self.bitrate = bitrate
+        # CAN interface backend. Options:
+        #   "socketcan"  — Linux native CAN (channel = "can0")
+        #   "slcan"      — generic SLCAN/LAWICEL ASCII USB-CAN adapters
+        #   "robstride_at" — Robstride's proprietary "AT" binary frame
+        #                   protocol over UART. Use this for the official
+        #                   Robstride USB-CAN module on Windows (channel =
+        #                   "COM9", tty_baudrate = 921600).
+        self.interface = interface
+        self.tty_baudrate = tty_baudrate
 
         if self.calibration:
             print(f"Using calibration: {self.calibration}")
@@ -93,7 +257,19 @@ class RobstrideBus:
         return self.channel_handler is not None
 
     def connect(self, handshake: bool = True) -> None:
-        """Open the serial port and initialise communication.
+        """Open the CAN interface and initialise communication.
+
+        The interface backend is selected by `self.interface`:
+
+        * ``"socketcan"`` (default, Linux): `channel` is the can device name
+          (e.g. ``"can0"``).
+        * ``"slcan"`` (Windows / macOS / Linux): `channel` is the serial port
+          (e.g. ``"COM9"`` or ``"/dev/ttyUSB0"``) and `tty_baudrate` is the
+          adapter's UART baudrate. Used by USB-CAN adapters that speak the
+          SLCAN / LAWICEL ASCII protocol.
+        * ``"robstride_at"``: Robstride's proprietary ``AT`` binary frame
+          protocol over UART. Use this for the official Robstride USB-CAN
+          module (channel = COM port, tty_baudrate = 921600).
         """
         if self.is_connected:
             raise Exception(
@@ -101,12 +277,32 @@ class RobstrideBus:
                 f"Do not call `{self.__class__.__name__}.connect()` twice."
             )
 
-        self.channel_handler = can.interface.Bus(
-            interface="socketcan",
-            channel=self.channel,
-            bitrate=self.bitrate,
+        if self.interface == "robstride_at":
+            # Robstride's own USB-CAN module uses a proprietary "AT" frame
+            # protocol, not standard SLCAN. Talk to it directly via pyserial.
+            self.channel_handler = RobstrideATSerialBus(
+                channel=self.channel,
+                tty_baudrate=self.tty_baudrate,
+            )
+            self.channel_handler._open()
+        else:
+            bus_kwargs: dict = {
+                "interface": self.interface,
+                "channel": self.channel,
+            }
+            # socketcan / slcan / most native interfaces accept `bitrate`.
+            if self.interface in ("socketcan", "slcan", "kvaser", "pcan", "vector", "ixxat"):
+                bus_kwargs["bitrate"] = self.bitrate
+            # serial-backed interfaces additionally need the UART baudrate.
+            if self.interface == "slcan":
+                bus_kwargs["ttyBaudrate"] = self.tty_baudrate
+
+            self.channel_handler = can.interface.Bus(**bus_kwargs)
+
+        print(
+            f"{self.__class__.__name__} connected "
+            f"(interface={self.interface}, channel={self.channel})."
         )
-        print(f"{self.__class__.__name__} connected.")
 
     def disconnect(self, disable_torque: bool = True) -> None:
         """Close the serial port (optionally disabling torque first).
@@ -239,9 +435,14 @@ class RobstrideBus:
             data=data,
         )
 
+        # Flush stale data before each transmit so the next recv() only
+        # sees the fresh response (AT serial protocol only).
+        if isinstance(self.channel_handler, RobstrideATSerialBus):
+            self.channel_handler.flush_input()
+
         self.channel_handler.send(frame)
 
-    def receive(self, timeout: float | None = None) -> tuple[int, int, int, bytes] | None:
+    def receive(self, timeout: float | None = 0.1) -> tuple[int, int, int, bytes] | None:
         """
         Receive a response from the motor.
 
@@ -251,6 +452,11 @@ class RobstrideBus:
         - Device ID (bit 7~0)
 
         CAN ID fields are Little Endian, and the data field is Big Endian.
+
+        A default ``timeout`` of 0.1 s is used so that serial-backed backends
+        (e.g. ``slcan`` over a COM port) wait long enough for a motor reply
+        instead of returning immediately. Pass ``timeout=None`` to block
+        indefinitely (socketcan behaviour).
 
         Returns:
             tuple: (communication_type, extra_data, device_id, data)
@@ -262,7 +468,6 @@ class RobstrideBus:
             frame = self.channel_handler.recv(timeout=timeout)
 
             if not frame:
-                print("WARNING: Received no response from the motor")
                 return None
 
             if not frame.is_extended_id:
@@ -286,7 +491,7 @@ class RobstrideBus:
         Returns:
             tuple: (position, velocity, torque, temperature)
         """
-        received_frame = self.receive(timeout=0.1)
+        received_frame = self.receive(timeout=0.5)
         if not received_frame:
             raise RuntimeError(f"No response from the motor {motor}")
         communication_type, extra_data, host_id, data = received_frame
@@ -363,7 +568,11 @@ class RobstrideBus:
         """
         Receive a parameter read response from the motor.
         """
-        communication_type, extra_data, host_id, data = self.receive()
+        response = self.receive(timeout=0.3)
+        if response is None:
+            raise RuntimeError("No response from motor (read parameter)")
+
+        communication_type, extra_data, host_id, data = response
 
         # unpack the extended ID
         assert communication_type == CommunicationType.READ_PARAMETER, (
@@ -458,17 +667,14 @@ class RobstrideBus:
             torque = torque * calibration["direction"]
 
         position = np.clip(position, -MODEL_MIT_POSITION_TABLE[model], MODEL_MIT_POSITION_TABLE[model])
-        position_u16 = int(((position / MODEL_MIT_POSITION_TABLE[model]) + 1.) * 0x7FFF)
-        position_u16 = np.clip(position_u16, 0x0, 0xFFFF)
+        position_u16 = int(np.clip(int(((position / MODEL_MIT_POSITION_TABLE[model]) + 1.) * 0x7FFF), 0x0, 0xFFFF))
         velocity = np.clip(velocity, -MODEL_MIT_VELOCITY_TABLE[model], MODEL_MIT_VELOCITY_TABLE[model])
-        velocity_u16 = int(((velocity / MODEL_MIT_VELOCITY_TABLE[model]) + 1.) * 0x7FFF)
-        velocity_u16 = np.clip(velocity_u16, 0x0, 0xFFFF)
+        velocity_u16 = int(np.clip(int(((velocity / MODEL_MIT_VELOCITY_TABLE[model]) + 1.) * 0x7FFF), 0x0, 0xFFFF))
         kp = np.clip(kp, 0., MODEL_MIT_KP_TABLE[model])
-        kp_u16 = int((kp / MODEL_MIT_KP_TABLE[model]) * 0xFFFF)
+        kp_u16 = int(np.clip(int((kp / MODEL_MIT_KP_TABLE[model]) * 0xFFFF), 0x0, 0xFFFF))
         kd = np.clip(kd, 0., MODEL_MIT_KD_TABLE[model])
-        kd_u16 = int((kd / MODEL_MIT_KD_TABLE[model]) * 0xFFFF)
-        torque_u16 = int((torque / MODEL_MIT_TORQUE_TABLE[model] + 1.) * 0x7FFF)
-        torque_u16 = np.clip(torque_u16, 0x0, 0xFFFF)
+        kd_u16 = int(np.clip(int((kd / MODEL_MIT_KD_TABLE[model]) * 0xFFFF), 0x0, 0xFFFF))
+        torque_u16 = int(np.clip(int((torque / MODEL_MIT_TORQUE_TABLE[model] + 1.) * 0x7FFF), 0x0, 0xFFFF))
 
         data = struct.pack(">HHHH", position_u16, velocity_u16, kp_u16, kd_u16)
 
@@ -493,6 +699,30 @@ class RobstrideBus:
             temperature = temperature
 
         return position, velocity, torque, temperature
+
+    def write_and_read_operation_frame(
+        self,
+        motor: str,
+        position: float,
+        kp: float,
+        kd: float,
+        velocity: float = 0,
+        torque: float = 0,
+    ) -> tuple[float, float, float, float]:
+        """
+        Send an MIT control frame and read back the status response.
+
+        This is an atomic write-then-read: the motor replies to every
+        OPERATION_CONTROL frame with an OPERATION_STATUS frame, so the
+        response must be consumed immediately after the write — before
+        any other bus traffic (e.g. parameter reads from the streaming
+        loop) can flush it from the serial receive buffer.
+
+        Returns:
+            tuple: (position, velocity, torque, temperature)
+        """
+        self.write_operation_frame(motor, position, kp, kd, velocity, torque)
+        return self.read_operation_frame(motor)
 
     def set_run_mode(self, motor: str, run_mode: int) -> None:
         """

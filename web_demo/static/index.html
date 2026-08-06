@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Robstride rs-00 电机控制 Demo</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">RS-00</span>
+      <span class="title">电机运控模式演示台</span>
+    </div>
+    <div class="conn-state">
+      <span id="connBadge" class="badge badge-off">未连接</span>
+      <span id="hwBadge" class="badge badge-sim">仿真器</span>
+      <span id="modeBadge" class="badge badge-mode">模式: -</span>
+      <span id="streamBadge" class="badge badge-off">数据流: 关闭</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ============ 左侧控制栏 ============ -->
+    <aside class="sidebar">
+      <section class="card">
+        <h3>连接配置</h3>
+        <label class="row">
+          <input type="radio" name="backend" value="sim" checked />
+          <span>仿真器 (无硬件)</span>
+        </label>
+        <label class="row">
+          <input type="radio" name="backend" value="hw" />
+          <span>真机 (CAN 适配器)</span>
+        </label>
+
+        <div id="hwConfig" class="hw-config hidden">
+          <label>CAN 接口
+            <select id="canIface">
+              <option value="robstride_at" selected>Robstride AT (USB-CAN 模块)</option>
+              <option value="slcan">slcan (通用串口 CAN)</option>
+              <option value="socketcan">socketcan (Linux)</option>
+            </select>
+          </label>
+          <div id="slcanRow">
+            <label>串口 (COM)
+              <div class="inline">
+                <select id="comPort"><option value="">检测中…</option></select>
+                <button id="btnRefreshPorts" class="btn btn-mini" type="button">刷新</button>
+              </div>
+            </label>
+            <label>串口波特率
+              <select id="ttyBaud">
+                <option value="115200">115200</option>
+                <option value="500000">500000</option>
+                <option value="921600" selected>921600</option>
+                <option value="1000000">1000000</option>
+                <option value="2000000">2000000</option>
+              </select>
+            </label>
+          </div>
+          <div id="socketcanRow" class="hidden">
+            <label>通道
+              <input id="channel" type="text" value="can0" />
+            </label>
+          </div>
+        </div>
+
+        <div class="grid2">
+          <label>电机 ID
+            <input id="motorId" type="number" value="1" min="1" max="255" />
+          </label>
+          <label>型号
+            <select id="model">
+              <option value="rs-00" selected>rs-00</option>
+            </select>
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="btnConnect" class="btn btn-primary">连接</button>
+          <button id="btnDisconnect" class="btn" disabled>断开</button>
+        </div>
+        <div class="btn-row">
+          <button id="btnPing" class="btn" disabled>Ping 测试连接</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>运行模式</h3>
+        <div id="modeTabs" class="mode-tabs">
+          <button class="mode-tab active" data-mode="0">MIT 运控</button>
+          <button class="mode-tab" data-mode="1">PP 位置</button>
+          <button class="mode-tab" data-mode="2">速度</button>
+          <button class="mode-tab" data-mode="3">电流</button>
+          <button class="mode-tab" data-mode="5">CSP 位置</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>电机控制</h3>
+        <div class="btn-row">
+          <button id="btnEnable" class="btn btn-success" disabled>使能</button>
+          <button id="btnDisable" class="btn" disabled>失能</button>
+        </div>
+        <div class="btn-row">
+          <button id="btnEStop" class="btn btn-danger" disabled>紧急停止</button>
+        </div>
+        <div class="btn-row">
+          <button id="btnStream" class="btn" disabled>开启数据流</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>实时状态</h3>
+        <div class="stat-grid">
+          <div class="stat"><span>位置</span><b id="statPos">0.000</b><i>rad</i></div>
+          <div class="stat"><span>速度</span><b id="statVel">0.000</b><i>rad/s</i></div>
+          <div class="stat"><span>力矩</span><b id="statTorque">0.000</b><i>Nm</i></div>
+          <div class="stat"><span>电流</span><b id="statIq">0.000</b><i>A</i></div>
+          <div class="stat"><span>温度</span><b id="statTemp">0.0</b><i>°C</i></div>
+          <div class="stat"><span>电压</span><b id="statVbus">0.0</b><i>V</i></div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- ============ 主区域 ============ -->
+    <section class="main">
+      <div class="visual-row">
+        <div class="card dial-card">
+          <h3>电机输出轴</h3>
+          <canvas id="dial" width="220" height="220"></canvas>
+          <div class="dial-readout">
+            <div><span>位置</span><b id="dialPos">0.000 rad</b></div>
+            <div><span>圈数</span><b id="dialRev">0.000 rev</b></div>
+          </div>
+        </div>
+
+        <div class="card chart-card">
+          <div class="chart-head">
+            <h3>位置 / 速度 / 力矩 实时曲线</h3>
+            <div class="legend">
+              <span class="lg lg-pos">位置</span>
+              <span class="lg lg-ref">位置参考</span>
+              <span class="lg lg-vel">速度</span>
+              <span class="lg lg-tau">力矩</span>
+            </div>
+          </div>
+          <canvas id="chart" width="900" height="320"></canvas>
+        </div>
+      </div>
+
+      <!-- 模式参数面板 -->
+      <div class="card params-card">
+        <h3 id="paramsTitle">模式参数</h3>
+
+        <!-- MIT -->
+        <div class="params" data-panel="0">
+          <div class="slider">
+            <label>目标位置 <i>rad</i><span class="val" id="mitPosV">0.00</span></label>
+            <input type="range" id="mitPos" min="-12.566" max="12.566" step="0.01" value="0" />
+          </div>
+          <div class="slider">
+            <label>前馈速度 <i>rad/s</i><span class="val" id="mitVelV">0.00</span></label>
+            <input type="range" id="mitVel" min="-50" max="50" step="0.1" value="0" />
+          </div>
+          <div class="slider">
+            <label>前馈力矩 <i>Nm</i><span class="val" id="mitTauV">0.00</span></label>
+            <input type="range" id="mitTau" min="-17" max="17" step="0.1" value="0" />
+          </div>
+          <div class="slider">
+            <label>位置增益 Kp <i>Nm/rad</i><span class="val" id="mitKpV">20.0</span></label>
+            <input type="range" id="mitKp" min="0" max="500" step="1" value="20" />
+          </div>
+          <div class="slider">
+            <label>阻尼增益 Kd <i>Nm/(rad/s)</i><span class="val" id="mitKdV">1.0</span></label>
+            <input type="range" id="mitKd" min="0" max="5" step="0.05" value="1" />
+          </div>
+          <div class="btn-col">
+            <button id="btnMitSend" class="btn btn-primary">发送指令</button>
+            <button id="btnMitHold" class="btn">保持当前位置</button>
+          </div>
+        </div>
+
+        <!-- PP -->
+        <div class="params hidden" data-panel="1">
+          <div class="slider">
+            <label>目标位置 <i>rad</i><span class="val" id="ppPosV">1.00</span></label>
+            <input type="range" id="ppPos" min="-12.566" max="12.566" step="0.01" value="1" />
+          </div>
+          <div class="slider">
+            <label>最大速度 <i>rad/s</i><span class="val" id="ppVelV">5.0</span></label>
+            <input type="range" id="ppVel" min="0.1" max="50" step="0.1" value="5" />
+          </div>
+          <div class="slider">
+            <label>加速度 <i>rad/s²</i><span class="val" id="ppAccV">10.0</span></label>
+            <input type="range" id="ppAcc" min="0.1" max="500" step="0.5" value="10" />
+          </div>
+          <div class="btn-col">
+            <button id="btnPpSend" class="btn btn-primary">运动到目标</button>
+            <button class="btn btn-quick" data-pp="0.0">回零</button>
+            <button class="btn btn-quick" data-pp="3.1416">+π</button>
+            <button class="btn btn-quick" data-pp="-3.1416">-π</button>
+          </div>
+        </div>
+
+        <!-- Velocity -->
+        <div class="params hidden" data-panel="2">
+          <div class="slider">
+            <label>目标速度 <i>rad/s</i><span class="val" id="velVelV">0.0</span></label>
+            <input type="range" id="velVel" min="-50" max="50" step="0.1" value="0" />
+          </div>
+          <div class="slider">
+            <label>加速度 <i>rad/s²</i><span class="val" id="velAccV">10.0</span></label>
+            <input type="range" id="velAcc" min="0.1" max="500" step="0.5" value="10" />
+          </div>
+          <div class="slider">
+            <label>电流限制 <i>A</i><span class="val" id="velCurV">5.0</span></label>
+            <input type="range" id="velCur" min="0.1" max="23" step="0.1" value="5" />
+          </div>
+          <div class="btn-col">
+            <button id="btnVelSend" class="btn btn-primary">发送速度</button>
+            <button id="btnVelStop" class="btn">停止 (0)</button>
+          </div>
+        </div>
+
+        <!-- Current -->
+        <div class="params hidden" data-panel="3">
+          <div class="slider">
+            <label>目标电流 Iq <i>A</i><span class="val" id="curIqV">0.00</span></label>
+            <input type="range" id="curIq" min="-23" max="23" step="0.05" value="0" />
+          </div>
+          <div class="btn-col">
+            <button id="btnCurSend" class="btn btn-primary">发送电流</button>
+            <button id="btnCurStop" class="btn">归零 (0)</button>
+          </div>
+          <p class="hint">⚠ 电流模式无速度闭环，空载下即使小电流也会快速加速。</p>
+        </div>
+
+        <!-- CSP -->
+        <div class="params hidden" data-panel="5">
+          <div class="slider">
+            <label>目标位置 <i>rad</i><span class="val" id="cspPosV">0.00</span></label>
+            <input type="range" id="cspPos" min="-12.566" max="12.566" step="0.01" value="0" />
+          </div>
+          <div class="slider">
+            <label>速度限制 <i>rad/s</i><span class="val" id="cspSpdV">8.0</span></label>
+            <input type="range" id="cspSpd" min="0.1" max="50" step="0.1" value="8" />
+          </div>
+          <div class="btn-col">
+            <button id="btnCspSend" class="btn btn-primary">发送位置</button>
+            <button id="btnCspHold" class="btn">保持当前位置</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 演示脚本 -->
+      <div class="card demo-card">
+        <h3>自动演示脚本</h3>
+        <div class="demo-grid">
+          <div class="demo-block">
+            <h4>MIT 模式</h4>
+            <button class="btn btn-demo" data-demo="mit_sine">正弦轨迹跟踪</button>
+            <button class="btn btn-demo" data-demo="mit_step">阶跃响应</button>
+          </div>
+          <div class="demo-block">
+            <h4>位置模式</h4>
+            <button class="btn btn-demo" data-demo="csp_sine">CSP 正弦跟踪</button>
+            <button class="btn btn-demo" data-demo="pp_tour">PP 多点巡航</button>
+          </div>
+          <div class="demo-block">
+            <h4>速度 / 电流</h4>
+            <button class="btn btn-demo" data-demo="velocity_step">速度阶跃</button>
+            <button class="btn btn-demo" data-demo="current_step">电流阶跃</button>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button id="btnStopDemo" class="btn btn-danger" disabled>停止演示</button>
+        </div>
+
+        <details class="demo-params">
+          <summary>演示参数（可选）</summary>
+          <div class="grid2">
+            <label>正弦幅值 <i>rad</i>
+              <input id="demoAmp" type="number" value="0.5" step="0.1" min="0" max="12" />
+            </label>
+            <label>正弦频率 <i>Hz</i>
+              <input id="demoFreq" type="number" value="0.5" step="0.1" min="0.05" max="5" />
+            </label>
+            <label>持续时间 <i>s</i>
+              <input id="demoDur" type="number" value="6" step="0.5" min="1" max="60" />
+            </label>
+            <label>阶跃目标 <i>rad</i>
+              <input id="demoStep" type="number" value="1.0" step="0.1" min="-12" max="12" />
+            </label>
+          </div>
+          <p class="hint">MIT 演示使用上方 MIT 面板的 Kp / Kd 值。</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <!-- 日志 -->
+  <section class="log-bar">
+    <div class="log-head">
+      <h3>日志</h3>
+      <button id="btnClearLog" class="btn btn-mini">清空</button>
+    </div>
+    <div id="log" class="log-body"></div>
+  </section>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
