@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -69,6 +70,154 @@ STREAM_HZ = 50.0
 # High-rate control loop for demo trajectories.
 DEMO_HZ = 100.0
 
+# --------------------------------------------------------------------------
+# "两只老虎" (Frère Jacques) — note frequencies & score
+# --------------------------------------------------------------------------
+# Equal-temperament frequencies (Hz) for C major, 4th octave.
+NOTE_FREQS: dict[str, float] = {
+    # Low octave (for motor music — keeps freq < 262 Hz so 1 kHz
+    # control rate gives ≥ 3.8 samples/cycle → accurate pitch).
+    "C3": 130.81, "D3": 146.83, "E3": 164.81, "F3": 174.61,
+    "G3": 196.00, "A3": 220.00, "Bb3": 233.08, "B3": 246.94,
+    # Mid octave
+    "C4": 261.63, "D4": 293.66, "E4": 329.63, "F4": 349.23,
+    "G4": 392.00, "A4": 440.00, "B4": 493.88, "C5": 523.25,
+    "rest": 0.0,
+}
+# Score: (note name, beats). 1 beat = 1 quarter note.
+TWO_TIGERS_SCORE: list[tuple[str, float]] = [
+    # 两只老虎，两只老虎
+    ("C4", 1), ("D4", 1), ("E4", 1), ("C4", 1),
+    ("C4", 1), ("D4", 1), ("E4", 1), ("C4", 1),
+    # 跑得快，跑得快
+    ("E4", 1), ("F4", 1), ("G4", 2),
+    ("E4", 1), ("F4", 1), ("G4", 2),
+    # 一只没有耳朵，一只没有尾巴
+    ("G4", 0.5), ("A4", 0.5), ("G4", 0.5), ("F4", 0.5), ("E4", 1), ("C4", 1),
+    ("G4", 0.5), ("A4", 0.5), ("G4", 0.5), ("F4", 0.5), ("E4", 1), ("C4", 1),
+    # 真奇怪，真奇怪
+    ("D4", 1), ("G3", 1), ("C4", 2),
+    ("D4", 1), ("G3", 1), ("C4", 2),
+]
+
+# 《山风山风等等我》— 万海东 (高潮/副歌部分)
+# 简谱来源：用户对照琴魂网简谱校正，调号 1=C, 4/4拍, J=94
+# 演奏低一个八度 (C3-C4) 以确保 1kHz 控制率下音调准确
+MOUNTAIN_WIND_SCORE: list[tuple[str, float]] = [
+    # === 第一段副歌 ===
+    # 山风山风等等我: 6 6 6 6 2 2 5 5
+    ("A3", 0.5), ("A3", 0.5), ("A3", 0.5), ("A3", 0.5),
+    ("D3", 0.5), ("D3", 0.5), ("G3", 0.5), ("G3", 0.5),
+    # 带我去山那头: 5 3 3 5 7 6 0
+    ("G3", 0.5), ("E3", 0.5), ("E3", 0.5), ("G3", 0.5),
+    ("B3", 1), ("A3", 0.5), ("rest", 0.5),
+    # 看看外面的世界: 6 6 6 6 1' 6 5 5
+    ("A3", 0.5), ("A3", 0.5), ("A3", 0.5), ("A3", 0.5),
+    ("C4", 0.5), ("A3", 0.5), ("G3", 0.5), ("G3", 0.5),
+    # 山河多锦绣: 5 5 3 2 3 0 3
+    ("G3", 0.5), ("G3", 0.5), ("E3", 0.5), ("D3", 0.5),
+    ("E3", 0.5), ("rest", 0.5), ("E3", 1),
+    # 和夕阳并肩走: 6 6 6 3 2 0 5
+    ("A3", 0.5), ("A3", 0.5), ("A3", 0.5), ("E3", 0.5),
+    ("D3", 0.5), ("rest", 0.5), ("G3", 1),
+    # 往事挥着手: 3 5 2 1 6 0
+    ("E3", 0.5), ("G3", 0.5), ("D3", 0.5), ("C3", 0.5),
+    ("A3", 1), ("rest", 1),
+    # 我想任性要一回自由: 6 5 6 1' 2 7 7 7
+    ("A3", 0.5), ("G3", 0.5), ("A3", 0.5), ("C4", 0.5),
+    ("D3", 0.5), ("B3", 0.5), ("B3", 0.5), ("B3", 0.5),
+    ("A3", 2),
+
+    # === 第二段副歌 ===
+    # 山风山风等等我: 6 6 6 6 2 2 5 5
+    ("A3", 0.5), ("A3", 0.5), ("A3", 0.5), ("A3", 0.5),
+    ("D3", 0.5), ("D3", 0.5), ("G3", 0.5), ("G3", 0.5),
+    # 带我去山那头: 5 3 3 5 7 6 0
+    ("G3", 0.5), ("E3", 0.5), ("E3", 0.5), ("G3", 0.5),
+    ("B3", 1), ("A3", 0.5), ("rest", 0.5),
+    # 听听外面的故事: 6 6 6 6 1' 6 5 5
+    ("A3", 0.5), ("A3", 0.5), ("A3", 0.5), ("A3", 0.5),
+    ("C4", 0.5), ("A3", 0.5), ("G3", 0.5), ("G3", 0.5),
+    # 岁月多温柔: 5 5 3 2 3 0 3
+    ("G3", 0.5), ("G3", 0.5), ("E3", 0.5), ("D3", 0.5),
+    ("E3", 0.5), ("rest", 0.5), ("E3", 1),
+    # 和月亮醉个酒: 6 6 6 3 2 0 5
+    ("A3", 0.5), ("A3", 0.5), ("A3", 0.5), ("E3", 0.5),
+    ("D3", 0.5), ("rest", 0.5), ("G3", 1),
+    # 跟狂风不回头: 3 5 2 1 6 0
+    ("E3", 0.5), ("G3", 0.5), ("D3", 0.5), ("C3", 0.5),
+    ("A3", 1), ("rest", 1),
+    # 把人生苦乐活通透: 6 5 6 1' 2 7 7 7
+    ("A3", 0.5), ("G3", 0.5), ("A3", 0.5), ("C4", 0.5),
+    ("D3", 0.5), ("B3", 0.5), ("B3", 0.5), ("B3", 0.5),
+    ("A3", 2),
+]
+
+from typing import List, Tuple
+
+# 《小村庄月弯弯》— 晚月moon (副歌/高潮部分)
+# 调号 1=C, 4/4拍, BPM≈70
+# 简谱映射: 低音5→G3 6→A3 7→B3 | 中音1→C4 2→D4 3→E4 | 0→休止
+# 注: E4=330Hz 在 1kHz 控制率下约 3 个采样点，音色稍粗但音高准确
+MOON_VILLAGE_SCORE: List[Tuple[str, float]] = [
+    # === 副歌（高潮） ===
+    # 小村庄月弯弯小河流水声潺潺: 2 1 6 1 [6] 5 6 7 1 7 6 5 6 6
+    ("D4", 0.5), ("C4", 0.5), ("A3", 0.5), ("C4", 0.5),
+    ("A3", 0.5),
+    ("G3", 0.5), ("A3", 0.5), ("B3", 0.5),
+    ("C4", 0.5), ("B3", 0.5), ("A3", 0.5), ("G3", 0.5),
+    ("A3", 0.5), ("A3", 1.5),
+
+    # 风轻扬云舒卷我家就在山那边: 6 6 3 3 2 1 2 3 5 6 3 2 2 3 3
+    ("A3", 0.5), ("A3", 0.5), ("E4", 0.5), ("E4", 0.5),
+    ("D4", 0.5), ("C4", 0.5), ("D4", 0.5), ("E4", 0.5),
+    ("G3", 0.5), ("A3", 0.5), ("E4", 0.5), ("D4", 0.5),
+    ("D4", 0.5), ("E4", 0.5), ("E4", 1.0),
+
+    # 那片金色的麦田在记忆里浮现: 3 2 2 1 6 2 1 [6] 2 1 7 1 7 6 5 6
+    ("E4", 0.5), ("D4", 0.5), ("D4", 0.5), ("C4", 0.5),
+    ("A3", 0.5), ("D4", 0.5), ("C4", 0.5),
+    ("A3", 0.5),
+    ("D4", 0.5), ("C4", 0.5), ("B3", 0.5), ("C4", 0.5),
+    ("B3", 0.5), ("A3", 0.5), ("G3", 0.5), ("A3", 0.5),
+
+    # 田野的虫鸣声唤醒我的童年: 3 6 6 5 3 2 2 1 2 3 5 2 3
+    ("E4", 0.5), ("A3", 0.5), ("A3", 0.5), ("G3", 0.5),
+    ("E4", 0.5), ("D4", 0.5), ("D4", 0.5), ("C4", 0.5),
+    ("D4", 0.5), ("E4", 0.5), ("G3", 0.5), ("D4", 0.5),
+    ("E4", 2.0),
+]
+
+# 《超级玛丽》地面主题曲 (Super Mario Bros. Overworld Theme)
+# 作曲: 近藤浩治 (Koji Kondo), C大调, 4/4拍, BPM≈200
+# 原曲音域 G4-A5 (392-880Hz)，降八度到 G3-A4 (196-440Hz)
+# 需 control_hz=2000 以确保 A4=440Hz 有 4.5 个采样点 (1000Hz 仅 2.3 个)
+# 简谱映射: 低音3→E3 5→G3 6→A3 7→B3 b7→Bb3 | 中音1→C4 2→D4 3→E4 4→F4 5→G4 6→A4
+MARIO_SCORE: List[Tuple[str, float]] = [
+    # === 标志性开头: E5 E5 (rest) E5 C5 E5 G5 (rest) G4 (rest) ===
+    ("E4", 0.5), ("E4", 0.25), ("rest", 0.25),
+    ("E4", 0.5), ("C4", 0.25), ("E4", 0.5),
+    ("G4", 0.75), ("rest", 0.25),
+    ("G3", 0.75), ("rest", 0.25),
+    # === 第二段: C5 G4 E4 A4 B4 Bb4 A4 G4 E5 G5 A5 F5 G5 ===
+    ("C4", 0.25), ("G3", 0.25), ("E3", 0.5),
+    ("A3", 0.25), ("B3", 0.25), ("Bb3", 0.25), ("A3", 0.25),
+    ("G3", 0.25), ("E4", 0.25), ("G4", 0.25), ("A4", 0.25),
+    ("F4", 0.25), ("G4", 0.25),
+    # === 第三段: E5 C5 D5 B4 (hold) ===
+    ("E4", 0.25), ("C4", 0.25), ("D4", 0.25), ("B3", 0.75),
+    # === 重复第二段 ===
+    ("C4", 0.25), ("G3", 0.25), ("E3", 0.5),
+    ("A3", 0.25), ("B3", 0.25), ("Bb3", 0.25), ("A3", 0.25),
+    ("G3", 0.25), ("E4", 0.25), ("G4", 0.25), ("A4", 0.25),
+    ("F4", 0.25), ("G4", 0.25),
+    # === 重复第三段 ===
+    ("E4", 0.25), ("C4", 0.25), ("D4", 0.25), ("B3", 0.75),
+    # === 结尾: G4 E4 D4 E4 C4 (hold) ===
+    ("G3", 0.25), ("E3", 0.25), ("D3", 0.25), ("E3", 0.25),
+    ("C3", 1.0),
+]
+
 
 class BackendManager:
     """Holds the current backend and orchestrates streaming / demo loops."""
@@ -80,6 +229,9 @@ class BackendManager:
         self._demo_task: asyncio.Task | None = None
         self._streaming = False
         self._t0 = time.perf_counter()
+        # Signal flag for stopping the music demo's inner control loop
+        # (which runs in a worker thread and can't see asyncio.CancelledError).
+        self._demo_stop_event = threading.Event()
 
     # ---------------------------------------------------- helpers
     @property
@@ -202,13 +354,19 @@ class BackendManager:
     async def enable(self) -> None:
         if not self._require():
             return
-        try:
-            await asyncio.to_thread(self.backend.enable)
-        except Exception as exc:
-            await self._log("error", f"使能失败: {exc}")
-            return
-        await self._log("info", "电机已使能")
-        await self._broadcast({"type": "status", **self._snapshot()})
+        max_retries = 3
+        for attempt in range(1, max_retries + 1):
+            try:
+                await asyncio.to_thread(self.backend.enable)
+                await self._log("info", "电机已使能")
+                await self._broadcast({"type": "status", **self._snapshot()})
+                return
+            except Exception as exc:
+                if attempt < max_retries:
+                    await self._log("warn", f"使能失败(第{attempt}次): {exc}，重试中…")
+                    await asyncio.sleep(0.5)
+                else:
+                    await self._log("error", f"使能失败(已重试{max_retries}次): {exc}")
 
     async def disable(self) -> None:
         if not self._require():
@@ -351,10 +509,12 @@ class BackendManager:
         self._stream_was_running = self._streaming
         if self._streaming:
             self.stop_stream()
+        self._demo_stop_event.clear()
         self._demo_task = asyncio.create_task(self._run_demo(demo, params))
         await self._broadcast({"type": "demo_started", "demo": demo})
 
     async def stop_demo(self) -> None:
+        self._demo_stop_event.set()
         if self._demo_task and not self._demo_task.done():
             self._demo_task.cancel()
             try:
@@ -379,6 +539,16 @@ class BackendManager:
                 await self._demo_current_step(params)
             elif demo == "pp_tour":
                 await self._demo_pp_tour(params)
+            elif demo == "music":
+                await self._demo_music(params, TWO_TIGERS_SCORE, "两只老虎")
+            elif demo == "music_mountain_wind":
+                await self._demo_music(params, MOUNTAIN_WIND_SCORE, "山风山风等等我")
+            elif demo == "music_moon_village":
+                await self._demo_music(params, MOON_VILLAGE_SCORE, "小村庄月弯弯")
+            elif demo == "music_mario":
+                await self._demo_music(params, MARIO_SCORE, "超级玛丽")
+            elif demo == "grip_control":
+                await self._demo_grip_control(params)
             else:
                 await self._log("error", f"未知演示: {demo}")
         except asyncio.CancelledError:
@@ -389,7 +559,11 @@ class BackendManager:
             # zero out force-producing targets before exiting the demo
             try:
                 if self.backend is not None and self.backend.enabled:
-                    await self._safe_zero()
+                    # grip_control manages its own motor state — the hold
+                    # loop keeps position, and release handles cleanup.
+                    # Calling _safe_zero here would kill the grip force.
+                    if demo != "grip_control":
+                        await self._safe_zero()
             except Exception:
                 pass
             await self._broadcast({"type": "demo_finished"})
@@ -531,6 +705,395 @@ class BackendManager:
             )
             await asyncio.sleep(dwell)
 
+    # ---- gripper force control ----
+    # 闭合方向为正（向 +1.5 rad），最大开合位置通过物理探测找到
+    GRIPPER_CLOSE_POS = 1.4   # rad, max close travel from zero point
+    GRIPPER_OPEN_KD = 0.8     # Kd for opening (velocity mode)
+    GRIPPER_CLOSE_KP = 5.0    # Kp for closing (compliant grasp)
+    GRIPPER_CLOSE_KD = 0.5    # Kd for closing
+    # 50°/s = 0.873 rad/s
+    GRIPPER_VEL = 1.746       # rad/s, uniform open/close speed (100°/s)
+    GRIPPER_STEP = 0.022      # rad per step (closing)
+    GRIPPER_DELAY = 0.025     # 40 Hz
+    GRIPPER_HOLD_KD = 3.0     # Kd for release — higher damping for smooth open
+
+    async def _demo_grip_control(self, params: dict) -> None:
+        """Force-controlled gripper grab.
+
+        Phase 1 — Find max-open (zero point):
+            Move toward the open direction (negative) until the position
+            stops changing for several consecutive steps → mechanical
+            limit reached → record as zero point.
+
+        Phase 2 — Uniform-speed close & grasp:
+            From the zero point, advance the target at a fixed step
+            rate toward +1.7 rad. When torque exceeds the threshold,
+            the gripper has grabbed an object → hold position.
+        """
+        kp = float(params.get("kp", self.GRIPPER_CLOSE_KP))
+        kd = float(params.get("kd", self.GRIPPER_CLOSE_KD))
+        torque_threshold = float(params.get("torque_threshold", 0.3))
+        delay = self.GRIPPER_DELAY
+
+        # Ensure MIT mode.
+        if self.backend.run_mode != MODE_MIT:
+            await asyncio.to_thread(self.backend.set_run_mode, MODE_MIT)
+            await self._log("info", "切换到 MIT 模式")
+
+        # ============================================================
+        # Phase 1: Find max-open position (zero point)
+        # — velocity mode: kp=0, kd>0, vel=-GRIPPER_VEL → motor spins
+        #   toward open at 50°/s regardless of current position. Detect
+        #   stall (position stops changing) = reached mechanical limit.
+        # ============================================================
+        await self._log("info", "🦾 寻找最大开合位置…")
+        prev_pos = 999.0
+        stall_count = 0
+        zero_pos = 0.0
+
+        while True:
+            if self._demo_stop_event.is_set():
+                break
+
+            pos, vel, _, _ = await asyncio.to_thread(
+                self.backend.write_and_read_operation_frame,
+                0.0,           # position target (irrelevant — kp=0)
+                0.0,           # kp = 0 → pure velocity control
+                self.GRIPPER_HOLD_KD,
+                -self.GRIPPER_VEL,  # velocity toward open
+                0.0,
+            )
+
+            await self._broadcast({
+                "type": "grip_progress",
+                "position": pos,
+                "target": 0.0,
+                "torque": 0.0,
+                "phase": "calibrating",
+            })
+
+            if abs(pos - prev_pos) < 0.003:
+                stall_count += 1
+            else:
+                stall_count = 0
+            prev_pos = pos
+
+            if stall_count >= 5:
+                zero_pos = pos
+                break
+
+            await asyncio.sleep(delay)
+
+        if self._demo_stop_event.is_set():
+            return
+
+        await self._log(
+            "info",
+            f"🦾 最大开合位置找到: {zero_pos:.3f} rad → 设为零点",
+        )
+
+        # ============================================================
+        # Phase 1.5: Stop — send vel=0 to decelerate from open speed
+        # ============================================================
+        for _ in range(5):
+            if self._demo_stop_event.is_set():
+                return
+            await asyncio.to_thread(
+                self.backend.write_and_read_operation_frame,
+                zero_pos, 0.0, kd, 0.0, 0.0,
+            )
+            await asyncio.sleep(delay)
+
+        # ============================================================
+        # Phase 2: Velocity-mode close — kp=0, vel=+GRIPPER_VEL
+        # Detect grasp by position stall (motor hits object → pos stops
+        # changing), same principle as zero-point detection.
+        # ============================================================
+        await self._log("info", "🦾 匀速闭合抓取…")
+        warmup = 5  # skip acceleration phase (~0.125 s)
+        step_count = 0
+        stall_count = 0
+        grabbed = False
+        grab_pos = 0.0
+        grab_torque = 0.0
+        prev_close_pos = 999.0  # for position-stall detection
+
+        while True:
+            if self._demo_stop_event.is_set():
+                break
+
+            pos, vel, torque, _ = await asyncio.to_thread(
+                self.backend.write_and_read_operation_frame,
+                0.0,               # position (irrelevant — kp=0)
+                0.0,               # kp = 0 → pure velocity control
+                kd,                # kd for damping
+                self.GRIPPER_VEL,  # velocity toward close
+                0.0,
+            )
+
+            await self._broadcast({
+                "type": "grip_progress",
+                "position": pos,
+                "target": 0.0,
+                "torque": torque,
+                "phase": "grasping",
+            })
+
+            step_count += 1
+
+            # After warmup, detect grasp:
+            #   1. Position stall (pos change < 0.003 rad) — hard contact
+            #   2. Torque spike (torque >= threshold) — backup
+            #   3. Velocity deficit (vel < 60% of command) — soft object
+            #      being compressed: position keeps creeping and torque
+            #      stays low, but the motor clearly lags the command
+            if step_count > warmup:
+                if step_count % 10 == 0:
+                    await self._log(
+                        "info",
+                        f"  闭合中: pos={pos:.3f}, vel={vel:.3f}, "
+                        f"torque={torque:.3f} Nm, stall={stall_count}",
+                    )
+                pos_stalled = abs(pos - prev_close_pos) < 0.003
+                vel_slow = abs(vel) < self.GRIPPER_VEL * 0.6
+                if pos_stalled or vel_slow or abs(torque) >= torque_threshold:
+                    stall_count += 1
+                else:
+                    stall_count = 0
+                prev_close_pos = pos
+
+                if stall_count >= 3:
+                    grabbed = True
+                    grab_pos = pos
+                    grab_torque = torque
+                    await self._log(
+                        "info",
+                        f"🦾 抓取成功! 位置={pos:.3f} rad "
+                        f"(零点+{pos-zero_pos:.3f}), "
+                        f"力矩={torque:.2f} Nm — 持续保持夹持力",
+                    )
+                    await self._broadcast({
+                        "type": "grip_status",
+                        "grabbed": True,
+                        "position": grab_pos,
+                        "torque": grab_torque,
+                        "zero_pos": zero_pos,
+                    })
+                    # Enter hold loop: torque-hold mode — kp=0, vel=0,
+                    # feedforward torque = grab_torque.  No position
+                    # correction → no bounce-back.
+                    while not self._demo_stop_event.is_set():
+                        await asyncio.to_thread(
+                            self.backend.write_and_read_operation_frame,
+                            0.0,           # position (irrelevant — kp=0)
+                            0.0,           # kp = 0 → no position correction
+                            self.GRIPPER_CLOSE_KD,  # kd for damping
+                            0.0,           # vel = 0 → stop closing
+                            grab_torque,   # feedforward torque = detected grip force
+                        )
+                        await asyncio.sleep(delay)
+                    break
+
+            # Fully closed without grabbing anything.
+            if pos - zero_pos > self.GRIPPER_CLOSE_POS:
+                break
+
+            await asyncio.sleep(delay)
+
+        if not grabbed:
+            # Stop the motor — it's still executing the closing velocity.
+            # Without this, the streaming loop's read_status() will keep
+            # resending vel=GRIPPER_VEL, making proportional control
+            # unresponsive.
+            await asyncio.to_thread(
+                self.backend.write_and_read_operation_frame,
+                0.0, 0.0, kd, 0.0, 0.0,  # kp=0, vel=0, torque=0 → stop
+            )
+            await self._log("warn", "夹爪已完全闭合，未检测到物体")
+
+        await self._broadcast({
+            "type": "grip_status",
+            "grabbed": grabbed,
+            "failed": not grabbed,
+            "position": grab_pos if grabbed else 0.0,
+            "torque": grab_torque if grabbed else 0.0,
+            "zero_pos": zero_pos,
+        })
+
+    async def grip_release(self) -> None:
+        """Release: stop grip hold, small reverse step, then zero torque."""
+        if not self._require():
+            return
+        if not self.backend.enabled:
+            await self._log("warn", "电机未使能，无法释放夹爪")
+            return
+
+        # Stop the grip hold loop first (sets _demo_stop_event → hold
+        # loop exits → _demo_task finishes).
+        await self.stop_demo()
+
+        # Clear the stop flag so our release loop can run.
+        self._demo_stop_event.clear()
+
+        if self.backend.run_mode != MODE_MIT:
+            await asyncio.to_thread(self.backend.set_run_mode, MODE_MIT)
+
+        # Read current position
+        pos, vel, _, _ = await asyncio.to_thread(
+            self.backend.write_and_read_operation_frame,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+        )
+
+        await self._log("info", f"🦾 释放夹爪… 从 {pos:.3f} rad 速度模式打开")
+
+        # Velocity mode: kp=0, vel=-0.873 (negative = open direction)
+        # Move at 50°/s for 1.5 seconds → ~1.3 rad opening
+        import time as _time
+        release_start = _time.perf_counter()
+        while _time.perf_counter() - release_start < 1.5:
+            if self._demo_stop_event.is_set():
+                break
+            pos, _, _, _ = await asyncio.to_thread(
+                self.backend.write_and_read_operation_frame,
+                0.0,   # position (irrelevant — kp=0)
+                0.0,   # kp = 0 (velocity mode)
+                1.0,   # kd — damping
+                -0.873,  # velocity toward open (50°/s)
+                0.0,
+            )
+            await self._broadcast({
+                "type": "grip_progress",
+                "position": pos,
+                "target": 0.0,
+                "torque": 0.0,
+                "phase": "releasing",
+            })
+            await asyncio.sleep(0.025)
+
+        # Stop motor
+        actual_pos, _, _, _ = await asyncio.to_thread(
+            self.backend.write_and_read_operation_frame,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+        )
+
+        await self._log("info", f"🦾 夹爪已释放 (位置={actual_pos:.3f} rad)")
+        await self._broadcast({
+            "type": "grip_status",
+            "grabbed": False,
+            "position": actual_pos,
+            "torque": 0.0,
+        })
+
+    # ---- music demo ----
+    async def _demo_music(
+        self, params: dict,
+        score: list[tuple[str, float]] | None = None,
+        title: str = "两只老虎",
+    ) -> None:
+        """Play a melody by applying a sinusoidal torque at each note's frequency.
+
+        Uses MIT mode with kp=0, kd=0 and a pure feed-forward torque sinusoid.
+        The alternating torque vibrates the motor shaft / coils at the note's
+        pitch, producing an audible tone — the same principle as driving a
+        stepper motor at a stepped rate to make it sing.
+        """
+        if score is None:
+            score = TWO_TIGERS_SCORE
+        beat = float(params.get("beat", 0.5))        # seconds per quarter note
+        amplitude = float(params.get("amplitude", 17.0))  # Nm, torque swing
+        control_hz = float(params.get("control_hz", 1000.0))
+
+        # Ensure we're in MIT mode (required for torque feed-forward).
+        if self.backend.run_mode != MODE_MIT:
+            await asyncio.to_thread(self.backend.set_run_mode, MODE_MIT)
+            await self._log("info", "切换到 MIT 模式")
+
+        total = len(score)
+        await self._log(
+            "info",
+            f"🎵 演奏: {title} ({total} 个音符, 节拍={beat}s, 幅度={amplitude}Nm)",
+        )
+
+        for i, (note, beats) in enumerate(score, 1):
+            if self._demo_stop_event.is_set():
+                break
+            freq = NOTE_FREQS.get(note, 0.0)
+            duration = beat * beats
+            # Short silent gap between notes for clarity (staccato).
+            gap = min(0.04, duration * 0.08)
+            play_dur = duration - gap
+
+            if freq > 0:
+                await self._log(
+                    "info",
+                    f"  [{i:>2}/{total}] {note} "
+                    f"({freq:>6.1f} Hz, {beats}拍)",
+                )
+            else:
+                await self._log("info", f"  [{i:>2}/{total}] 休止 {beats}拍")
+
+            # Play the note in a worker thread (high-rate control loop).
+            await asyncio.to_thread(
+                self._play_note, freq, play_dur, amplitude, control_hz,
+            )
+            # Brief silence between notes.
+            if gap > 0 and not self._demo_stop_event.is_set():
+                await asyncio.to_thread(
+                    self._play_note, 0.0, gap, 0.0, control_hz,
+                )
+
+        # Silence the motor.
+        try:
+            await asyncio.to_thread(
+                self.backend.write_and_read_operation_frame,
+                0.0, 0.0, 0.0, 0.0, 0.0,
+            )
+        except Exception:
+            pass
+        await self._log("info", "🎵 演奏结束")
+
+    def _play_note(
+        self, freq: float, duration: float,
+        amplitude: float, control_hz: float,
+    ) -> None:
+        """Worker-thread routine: drive the motor with a sinusoidal torque
+        at ``freq`` Hz for ``duration`` seconds.
+
+        Runs entirely in a single thread (via ``asyncio.to_thread``) so the
+        control rate is not gated by the asyncio event loop. Uses
+        ``write_operation_frame`` (not ``write_and_read_operation_frame``)
+        to maximise throughput — we don't need the status response while
+        playing, and skipping the read roughly doubles the achievable
+        control rate.
+
+        Timing: Windows ``time.sleep`` has ~15 ms resolution, which is far
+        too coarse for 1 kHz control.  We sleep until ~1 ms before the
+        target tick, then busy-wait the remainder for sub-ms precision.
+        """
+        period = 1.0 / control_hz
+        start = time.perf_counter()
+        next_tick = start
+        while not self._demo_stop_event.is_set():
+            t = time.perf_counter() - start
+            if t >= duration:
+                break
+            if freq > 0.0:
+                tau = amplitude * math.sin(2.0 * math.pi * freq * t)
+            else:
+                tau = 0.0
+            self.backend.write_operation_frame(0.0, 0.0, 0.0, 0.0, tau)
+            next_tick += period
+            sleep_for = next_tick - time.perf_counter()
+            if sleep_for > 0.002:
+                # Sleep until ~1 ms before target, then busy-wait.
+                time.sleep(sleep_for - 0.001)
+            if sleep_for > 0:
+                while time.perf_counter() < next_tick:
+                    pass
+            else:
+                # Falling behind — resync to avoid a catch-up burst.
+                next_tick = time.perf_counter()
+
     # ---------------------------------------------------- misc
     def _require(self) -> bool:
         return self.backend is not None and self.backend.is_connected
@@ -654,6 +1217,10 @@ async def handle_message(msg: dict) -> None:
         manager.start_stream()
     elif mtype == "stop_stream":
         manager.stop_stream()
+    elif mtype == "grip_control":
+        await manager.start_demo("grip_control", msg.get("params", {}))
+    elif mtype == "grip_release":
+        await manager.grip_release()
     else:
         await manager._log("error", f"未知消息类型: {mtype}")
 

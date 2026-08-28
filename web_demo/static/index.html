@@ -261,6 +261,10 @@
             <h4>MIT 模式</h4>
             <button class="btn btn-demo" data-demo="mit_sine">正弦轨迹跟踪</button>
             <button class="btn btn-demo" data-demo="mit_step">阶跃响应</button>
+            <button class="btn btn-demo" data-demo="music">🎵 两只老虎</button>
+            <button class="btn btn-demo" data-demo="music_mountain_wind">🏔️ 山风山风等等我</button>
+            <button class="btn btn-demo" data-demo="music_moon_village">🌙 小村庄月弯弯</button>
+            <button class="btn btn-demo" data-demo="music_mario">🎮 超级玛丽</button>
           </div>
           <div class="demo-block">
             <h4>位置模式</h4>
@@ -293,10 +297,53 @@
               <input id="demoStep" type="number" value="1.0" step="0.1" min="-12" max="12" />
             </label>
           </div>
-          <p class="hint">MIT 演示使用上方 MIT 面板的 Kp / Kd 值。</p>
+          <p class="hint">MIT 演示使用上方 MIT 面板的 Kp / Kd 值。🎵 音乐演示通过 MIT 力矩正弦振动发声（幅度 17Nm 最大）。</p>
         </details>
       </div>
     </section>
+
+    <!-- ============ 右侧夹爪栏 ============ -->
+    <aside class="gripper-sidebar">
+      <!-- 夹爪控制 -->
+      <div class="card gripper-card">
+        <h3>机械夹爪控制</h3>
+        <div class="gripper-status-row">
+          <span id="gripStatus" class="grip-indicator grip-open">夹爪已释放</span>
+          <span id="gripPos" class="grip-pos-display">0.000 rad</span>
+        </div>
+        <div class="grid2">
+          <label>抓取力矩阈值 <i>Nm</i>
+            <input id="gripTorqueThr" type="number" value="0.3" step="0.1" min="0.1" max="5" />
+          </label>
+          <label>位置刚度 Kp <i>Nm/rad</i>
+            <input id="gripKp" type="number" value="5.0" step="0.5" min="1" max="50" />
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="btnGrip" class="btn btn-primary">🦾 抓取</button>
+          <button id="btnGripRelease" class="btn">释放</button>
+        </div>
+        <p class="hint">点击「抓取」：先自动寻找最大开合位置设为零点，再匀速闭合，检测到速度堵转即抓取成功。点击「释放」匀速打开。</p>
+      </div>
+
+      <!-- 手柄控制 -->
+      <div class="card">
+        <h3>PS4 手柄控制</h3>
+        <div class="stat-grid">
+          <div class="stat"><span>手柄</span><b id="gpStatus">未连接</b></div>
+          <div class="stat"><span>L2 打开</span><b id="gpL2">0%</b></div>
+          <div class="stat"><span>R2 闭合</span><b id="gpR2">0%</b></div>
+        </div>
+        <div class="gp-mapping">
+          <div class="gp-row"><b>L1</b> 使能电机</div>
+          <div class="gp-row"><b>R1</b> 失能电机</div>
+          <div class="gp-row"><b>L2</b> 打开夹爪（比例控制）</div>
+          <div class="gp-row"><b>R2</b> 闭合夹爪（比例控制）</div>
+          <div class="gp-row"><b>✕</b> 自动抓取</div>
+          <div class="gp-row"><b>○</b> 释放夹爪</div>
+        </div>
+      </div>
+    </aside>
   </main>
 
   <!-- 日志 -->

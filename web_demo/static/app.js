@@ -16,6 +16,57 @@ let demoRunning = false;
 let streaming = false;
 let limits = { pos: 12.566, vel: 50, torque: 17, kp: 500, kd: 5 };
 
+// Latest feedback for proportional-control grip detection
+let lastFb = { torque: 0, vel: 0, pos: 0 };
+let lastFbSeq = 0; // increments on every feedback message
+// Name of the currently running backend demo (null when idle)
+let activeDemo = null;
+// Proportional-control grip state
+let gpGrabbed = false;
+let gpStallCount = 0;
+let gpGrabPos = 0;
+let gpGrabTorque = 0;
+let gpOpenPos = 0;      // open reference position (rad)
+let gpHasZero = false;  // calibrated zero point received from backend
+let gpL2Active = false;
+let gpR2Active = false;
+let gpWasActive = false; // trigger was active in the previous poll
+let gpLastSeq = -1;      // feedback seq last evaluated for grasp detection
+let gpAnnouncedGrab = false; // voice already announced for current grab
+let gpPrevPos = 0;       // previous position sample (open-limit detection)
+let gpLimitFound = false; // open mechanical limit reached via L2
+let gpWarmup = 0;        // samples to skip after L2 press (acceleration)
+
+// ---------- voice ----------
+const synth = window.speechSynthesis || null;
+let voiceUnlocked = false;
+
+// Unlock speech synthesis on first user interaction (browser requirement)
+function unlockVoice() {
+  if (voiceUnlocked || !synth) return;
+  voiceUnlocked = true;
+  const u = new SpeechSynthesisUtterance("");
+  u.volume = 0;
+  synth.speak(u);
+}
+document.addEventListener("click", unlockVoice, { once: true });
+document.addEventListener("keydown", unlockVoice, { once: true });
+window.addEventListener("gamepadconnected", unlockVoice, { once: true });
+
+function speak(text) {
+  if (!synth) return;
+  try {
+    synth.resume();
+    synth.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "zh-CN";
+    u.rate = 1.2;
+    synth.speak(u);
+  } catch (e) { /* ignore speech errors */ }
+}
+// Periodic resume to prevent Chrome from pausing speech synthesis
+if (synth) setInterval(() => synth.resume(), 10000);
+
 // ring buffer of feedback samples for the chart
 const HISTORY = 10.0; // seconds
 const samples = []; // {t, pos, vel, torque, pos_ref, vel_ref}
@@ -64,15 +115,51 @@ function handleMessage(msg) {
       break;
     case "demo_started":
       demoRunning = true;
+      activeDemo = msg.demo || null;
+      gpGrabbed = false;
+      gpStallCount = 0;
+      gpGrabPos = 0;
+      gpGrabTorque = 0;
+      gpWasActive = false;
+      gpL2Active = false;
+      gpR2Active = false;
+      gpAnnouncedGrab = false;
+      gpLimitFound = false;
+      gpWarmup = 0;
       $("btnStopDemo").disabled = false;
       document.querySelectorAll(".btn-demo").forEach((b) => (b.disabled = true));
-      log("info", `演示开始: ${msg.demo}`);
+      // Disable grip button while a demo (including grip_control) is running
+      if (msg.demo === "grip_control") {
+        $("btnGrip").disabled = true;
+        log("info", `演示开始: ${msg.demo}`);
+      } else {
+        log("info", `演示开始: ${msg.demo}`);
+      }
       break;
     case "demo_finished":
       demoRunning = false;
+      activeDemo = null;
+      gpGrabbed = false;
+      gpStallCount = 0;
+      gpGrabPos = 0;
+      gpGrabTorque = 0;
+      gpWasActive = false;
+      gpL2Active = false;
+      gpR2Active = false;
+      gpLimitFound = false;
+      gpWarmup = 0;
       $("btnStopDemo").disabled = true;
       document.querySelectorAll(".btn-demo").forEach((b) => (b.disabled = false));
+      // Re-enable gripper buttons after demo finishes
+      $("btnGrip").disabled = false;
+      $("btnGripRelease").disabled = false;
       log("info", "演示结束");
+      break;
+    case "grip_progress":
+      onGripProgress(msg);
+      break;
+    case "grip_status":
+      onGripStatus(msg);
       break;
   }
 }
@@ -107,6 +194,11 @@ function onStatus(s) {
 }
 
 function onFeedback(s) {
+  // Track latest feedback for proportional-control grip detection
+  lastFbSeq++;
+  if (s.torque !== undefined) lastFb.torque = s.torque;
+  if (s.velocity !== undefined) lastFb.vel = s.velocity;
+  if (s.position !== undefined) lastFb.pos = s.position;
   if (s.connected !== undefined) {
     // also refresh connection-level flags from feedback
     if (s.connected !== backendConnected || s.enabled !== motorEnabled) {
@@ -199,6 +291,42 @@ function sendControlForMode() {
   }
 }
 
+// ---------- gripper ----------
+function onGripProgress(msg) {
+  if (msg.position !== undefined) {
+    $("gripPos").textContent = msg.position.toFixed(3) + " rad";
+  }
+}
+
+function onGripStatus(msg) {
+  setGripUI(!!msg.grabbed, msg.position, msg.torque);
+  // Remember the calibrated open position for gamepad control
+  if (msg.zero_pos !== undefined && msg.zero_pos !== null) {
+    gpOpenPos = msg.zero_pos;
+    gpHasZero = true;
+  }
+  if (msg.grabbed) {
+    if (!gpAnnouncedGrab) {
+      gpAnnouncedGrab = true;
+      speak("抓取成功");
+    }
+  } else {
+    gpAnnouncedGrab = false;
+    if (msg.failed) speak("未检测到物体");
+  }
+}
+
+function sendGripControl() {
+  if (!backendConnected || !motorEnabled) return;
+  send({
+    type: "grip_control",
+    params: {
+      torque_threshold: parseFloat($("gripTorqueThr").value),
+      kp: parseFloat($("gripKp").value),
+    },
+  });
+}
+
 // ---------- demos ----------
 function startDemo(name) {
   const params = {};
@@ -226,9 +354,290 @@ function startDemo(name) {
     params.vel_max = parseFloat($("ppVel").value);
     params.acc_set = parseFloat($("ppAcc").value);
     params.dwell = 1.5;
+  } else if (name === "music") {
+    params.beat = 0.5;
+    params.amplitude = 17.0;
+  } else if (name === "music_mountain_wind") {
+    params.beat = 0.55;
+    params.amplitude = 17.0;
+  } else if (name === "music_moon_village") {
+    params.beat = 0.7;
+    params.amplitude = 17.0;
+  } else if (name === "music_mario") {
+    params.beat = 0.2;
+    params.amplitude = 17.0;
+    params.control_hz = 2000;
   }
   send({ type: "start_demo", demo: name, params });
 }
+
+// ---------- PS4 gamepad ----------
+// Button mapping (Standard Gamepad spec):
+//  0=Cross  1=Circle  2=Square  3=Triangle
+//  4=L1  5=R1  6=L2(analog) 7=R2(analog)
+//  8=Share 9=Options 10=L3 11=R3 12=PS
+
+let gpPrev = {};      // previous button pressed states
+let gpActive = false; // gamepad connected
+
+// Update grip status UI (shared by proportional control & auto-grip)
+function setGripUI(grabbed, pos, torque) {
+  const el = $("gripStatus");
+  if (grabbed) {
+    const p = (pos ?? 0).toFixed(3);
+    const t = (torque ?? 0).toFixed(2);
+    el.textContent = `已抓取物体 (位置 ${p} rad, 力矩 ${t} Nm)`;
+    el.className = "grip-indicator grip-grabbed";
+  } else {
+    el.textContent = "夹爪已释放";
+    el.className = "grip-indicator grip-open";
+  }
+  if (pos !== undefined && pos !== null) {
+    $("gripPos").textContent = pos.toFixed(3) + " rad";
+  }
+}
+
+function gpPoll() {
+  const pads = navigator.getGamepads();
+  const gp = pads[0];
+  if (!gp) {
+    if (gpActive) {
+      gpActive = false;
+      $("gpStatus").textContent = "未连接";
+      log("info", "PS4 手柄已断开");
+    }
+    return;
+  }
+  if (!gpActive) {
+    gpActive = true;
+    $("gpStatus").textContent = "已连接";
+    log("info", "PS4 手柄已连接: " + gp.id.substring(0, 30));
+  }
+
+  // L1 (button 4) — enable motor (edge trigger)
+  if (gp.buttons[4].pressed && !gpPrev[4]) {
+    send({ type: "enable" });
+    speak("电机已使能");
+  }
+  // R1 (button 5) — disable motor (edge trigger)
+  if (gp.buttons[5].pressed && !gpPrev[5]) {
+    send({ type: "disable" });
+    speak("电机已失能");
+  }
+  // Cross (button 0) — auto grab (edge trigger)
+  if (gp.buttons[0].pressed && !gpPrev[0]) {
+    sendGripControl();
+    speak("开始自动抓取");
+  }
+  // Circle (button 1) — release (edge trigger)
+  if (gp.buttons[1].pressed && !gpPrev[1]) {
+    gpLimitFound = false;
+    // Backend release works for both auto-grip (stops the hold loop)
+    // and proportional grabs (opens ~1.3 rad, then stops the motor).
+    send({ type: "grip_release" });
+    speak("释放夹爪");
+  }
+
+  // L2 (button 7) — proportional OPEN (velocity mode)
+  // R2 (button 6) — proportional CLOSE (position mode + grasp detect)
+  const l2 = gp.buttons[7] ? gp.buttons[7].value : 0;
+  const r2 = gp.buttons[6] ? gp.buttons[6].value : 0;
+  $("gpL2").textContent = Math.round(l2 * 100) + "%";
+  $("gpR2").textContent = Math.round(r2 * 100) + "%";
+
+  // Allow the triggers to interrupt a running grip-hold demo (after a
+  // successful auto-grab the backend hold loop runs forever and would
+  // otherwise block gamepad control until ○ is pressed).
+  if (demoRunning && activeDemo === "grip_control" && (l2 > 0.05 || r2 > 0.05)) {
+    send({ type: "stop_demo" });
+  }
+
+  // Proportional control: only when no demo is running and motor is enabled
+  if (!demoRunning && motorEnabled && backendConnected) {
+    const threshold = parseFloat($("gripTorqueThr").value) || 0.3;
+
+    // Ensure MIT mode
+    if (currentMode !== 0) {
+      send({ type: "set_mode", mode: 0 });
+    }
+
+    const active = l2 > 0.05 || r2 > 0.05;
+
+    if (active) {
+      gpWasActive = true;
+
+      if (l2 > 0.05) {
+        // L2 — open proportionally: velocity mode (kp=0, vel<0).
+        // Safe at the mechanical limit (stall torque = kd·vel ≈ 0.7 Nm)
+        // and doubles as open-limit detection for later close control.
+        gpR2Active = false;
+        if (!gpL2Active) {
+          gpL2Active = true;
+          gpStallCount = 0;
+          gpWarmup = 0;
+          gpPrevPos = lastFb.pos;
+          gpLastSeq = lastFbSeq;
+          speak("按比例打开夹爪");
+        }
+        if (gpGrabbed) {
+          gpGrabbed = false;
+          gpStallCount = 0;
+          setGripUI(false, 0, 0);
+        }
+
+        if (gpLimitFound) {
+          // Already at the open limit — keep the motor stopped
+          send({
+            type: "control",
+            params: { position: 0, kp: 0, kd: 0.8, velocity: 0, torque: 0 },
+          });
+        } else {
+          send({
+            type: "control",
+            params: { position: 0, kp: 0, kd: 0.8, velocity: -1.746 * l2, torque: 0 },
+          });
+          // Open-limit detection: position stops changing (skip the
+          // acceleration warmup and very slow presses)
+          if (lastFbSeq !== gpLastSeq && l2 > 0.4) {
+            gpLastSeq = lastFbSeq;
+            gpWarmup++;
+            if (gpWarmup > 5) {
+              if (Math.abs(lastFb.pos - gpPrevPos) < 0.003) {
+                gpStallCount++;
+              } else {
+                gpStallCount = 0;
+              }
+              if (gpStallCount >= 5) {
+                gpLimitFound = true;
+                gpOpenPos = lastFb.pos;
+                gpHasZero = true;
+                log("info", `已到最大开合位置: ${lastFb.pos.toFixed(3)} rad (手柄校准)`);
+              }
+            }
+            gpPrevPos = lastFb.pos;
+          }
+        }
+      } else {
+        // R2 — proportional close (position mode: kp=10, smooth tracking)
+        gpL2Active = false;
+        gpLimitFound = false;
+        if (!gpR2Active) {
+          gpR2Active = true;
+          gpStallCount = 0;
+          gpWarmup = 0;
+          gpPrevPos = lastFb.pos;
+          gpLastSeq = lastFbSeq;
+          if (!gpHasZero) gpOpenPos = lastFb.pos;
+          speak("按比例关闭夹爪");
+        }
+
+        if (gpGrabbed) {
+          // Already grabbed — torque feedforward hold (no position correction)
+          send({
+            type: "control",
+            params: { position: 0, kp: 0, kd: 0.5, velocity: 0, torque: gpGrabTorque },
+          });
+        } else {
+          // Close target: proportional travel from the open reference,
+          // capped slightly beyond the mechanical stroke so a full press
+          // always reaches complete closure (fixes the residual gap).
+          const target = gpOpenPos + r2 * 1.6;
+          send({
+            type: "control",
+            params: { position: target, kp: 10.0, kd: 0.8, velocity: 0, torque: 0 },
+          });
+
+          // Grasp detection — evaluate once per fresh feedback sample.
+          // Position-mode torque is unreliable for detection (kp tracking
+          // lag alone easily exceeds the threshold), so use POSITION STALL.
+          // Crucially, require the target to still be AHEAD of the actual
+          // position: when the motor simply reaches the commanded target
+          // it also stalls — that's "done moving", not "hit an object".
+          // Without this check every completed travel was misdetected as
+          // a grab and the release hold kept the gripper floating in
+          // place with no bounce-back.
+          if (lastFbSeq !== gpLastSeq && r2 > 0.4) {
+            gpLastSeq = lastFbSeq;
+            gpWarmup++;
+            if (gpWarmup > 5) {
+              const posStalled = Math.abs(lastFb.pos - gpPrevPos) < 0.003;
+              const targetAhead = target - lastFb.pos > 0.05;
+              if (posStalled && targetAhead) {
+                gpStallCount++;
+              } else {
+                gpStallCount = 0;
+              }
+              if (gpStallCount >= 3) {
+                // Distinguish "grabbed an object" from "fully closed on
+                // nothing": near the end of the calibrated stroke it's the
+                // mechanical limit, not an object.
+                const nearFullClose =
+                  gpHasZero && lastFb.pos > gpOpenPos + 1.3;
+                if (!nearFullClose) {
+                  gpGrabbed = true;
+                  gpGrabPos = lastFb.pos;
+                  gpGrabTorque = Math.max(-3, Math.min(3, lastFb.torque));
+                  setGripUI(true, gpGrabPos, gpGrabTorque);
+                  speak("抓取成功");
+                }
+              }
+            }
+            gpPrevPos = lastFb.pos;
+          }
+        }
+      }
+    } else {
+      // Both triggers released — send ONE final command, then stay silent
+      // so the gamepad does not fight the web UI (the backend streaming
+      // loop keeps re-sending the last command).
+      const wasOpening = gpL2Active;
+      gpL2Active = false;
+      gpR2Active = false;
+      if (gpWasActive) {
+        gpWasActive = false;
+        if (gpGrabbed) {
+          // Keep holding the grabbed object with the detected torque
+          send({
+            type: "control",
+            params: { position: 0, kp: 0, kd: 0.5, velocity: 0, torque: gpGrabTorque },
+          });
+        } else if (wasOpening || gpLimitFound) {
+          // Was opening (velocity mode) — just stop in place / stay at limit
+          send({
+            type: "control",
+            params: { position: 0, kp: 0, kd: 0.8, velocity: 0, torque: 0 },
+          });
+        } else {
+          // Was closing — bounce back to the open reference. When never
+          // calibrated, gpOpenPos is the position where R2 was pressed,
+          // so the gripper bounces back to its closing start point.
+          send({
+            type: "control",
+            params: { position: gpOpenPos, kp: 10.0, kd: 0.8, velocity: 0, torque: 0 },
+          });
+        }
+      }
+    }
+  }
+
+  // Save button states
+  for (let i = 0; i < gp.buttons.length; i++) {
+    gpPrev[i] = gp.buttons[i].pressed;
+  }
+}
+
+// Poll gamepad at 50Hz for responsive proportional control
+setInterval(gpPoll, 20);
+
+// Listen for connection events
+window.addEventListener("gamepadconnected", (e) => {
+  log("info", "手柄连接事件: " + e.gamepad.id.substring(0, 30));
+});
+window.addEventListener("gamepaddisconnected", () => {
+  gpActive = false;
+  $("gpStatus").textContent = "未连接";
+  log("info", "PS4 手柄已断开");
+});
 
 // =========================================================================
 // Real-time chart (canvas)
@@ -614,6 +1023,10 @@ async function init() {
     b.addEventListener("click", () => startDemo(b.dataset.demo));
   });
   $("btnStopDemo").addEventListener("click", () => send({ type: "stop_demo" }));
+
+  // gripper
+  $("btnGrip").addEventListener("click", sendGripControl);
+  $("btnGripRelease").addEventListener("click", () => send({ type: "grip_release" }));
 
   // log clear
   $("btnClearLog").addEventListener("click", () => { $("log").innerHTML = ""; });

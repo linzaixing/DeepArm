@@ -62,14 +62,14 @@ html, body {
 
 .layout {
   display: grid;
-  grid-template-columns: 300px 1fr;
-  gap: 16px;
+  grid-template-columns: 280px 1fr 260px;
+  gap: 14px;
   padding: 16px;
   align-items: start;
 }
-
 .sidebar { display: flex; flex-direction: column; gap: 14px; }
 .main { display: flex; flex-direction: column; gap: 14px; }
+.gripper-sidebar { display: flex; flex-direction: column; gap: 14px; }
 
 .card {
   background: var(--bg-card);
@@ -222,9 +222,50 @@ label input, label select {
 
 body { padding-bottom: 150px; }
 
-@media (max-width: 1100px) {
+@media (max-width: 1400px) {
+  .layout { grid-template-columns: 280px 1fr; }
+  .gripper-sidebar { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; }
+  .gripper-sidebar > .card { flex: 1; min-width: 280px; }
+}
+@media (max-width: 900px) {
   .layout { grid-template-columns: 1fr; }
   .visual-row { grid-template-columns: 1fr; }
   .params { grid-template-columns: 1fr; }
   .demo-grid { grid-template-columns: 1fr; }
+  .gripper-sidebar { flex-direction: column; }
 }
+
+/* ---- gripper ---- */
+.gripper-card .gripper-status-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.grip-indicator {
+  display: inline-block;
+  padding: 6px 14px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.grip-open {
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+.grip-grabbed {
+  background: rgba(34, 197, 94, 0.15);
+  color: #4ade80;
+  border: 1px solid rgba(34, 197, 94, 0.4);
+}
+.grip-pos-display {
+  font-size: 13px;
+  color: var(--accent-2);
+  font-family: "Consolas", "Courier New", monospace;
+}
+
+/* ---- gamepad ---- */
+.gp-mapping { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.gp-row { font-size: 12px; color: var(--text-dim); }
+.gp-row b { color: var(--accent-2); display: inline-block; min-width: 30px; }
