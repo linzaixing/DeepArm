@@ -36,8 +36,10 @@ WebSocket protocol (JSON):
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import math
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -1242,6 +1244,188 @@ async def api_limits():
             {"mode": MODE_CURRENT, "name": MODE_NAMES[MODE_CURRENT]},
             {"mode": MODE_CSP, "name": MODE_NAMES[MODE_CSP]},
         ],
+    }
+
+
+# --------------------------------------------------------------------------
+# AI voice + vision command (阿里 DashScope 平台)
+# --------------------------------------------------------------------------
+# 流程（MCP 工具调用模式）:
+#   1. 前端录音(WAV) + 相机抓帧 → POST /api/ai_command
+#   2. 阿里 qwen3-asr 语音识别 → 文本
+#   3. qwen3.7-flash（多模态，带图/纯文本均可）从注册的"工具"中选择动作:
+#        - gripper_grab   → 现有自动抓取接口 manager.start_demo("grip_control")
+#        - gripper_release→ 现有释放接口 manager.grip_release()
+#   4. 返回识别文本 / 动作 / 模型回复（前端语音播报）
+DASHSCOPE_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+AI_CHAT_MODEL = "qwen3.7-flash"
+AI_ASR_MODEL = "qwen3-asr-flash"
+
+AI_SYSTEM_PROMPT = """你是机械夹爪语音助手。用户会给你一条语音指令（转写文本），可能附带一张相机画面。
+可用的动作工具（与 MCP tool 定义同构）：
+- gripper_grab: 自动抓取 —— 夹爪自动寻找零点并闭合抓取物体。当用户说"抓取/夹住/拿/闭合抓取"等。
+- gripper_release: 释放夹爪 —— 打开夹爪放下物体。当用户说"释放/打开/松开/放下"等。
+- none: 不执行任何动作。指令含糊或与夹爪无关时选择此项。
+只输出一个 JSON 对象（不要多余文字）：
+{"action": "gripper_grab|gripper_release|none", "reply": "简短的中文回复(20字内)"}"""
+
+
+async def _qwen_asr(api_key: str, audio_bytes: bytes, model: str = AI_ASR_MODEL) -> str:
+    """阿里 qwen3-asr 语音识别：WAV 音频 → 文本（多模态对话接口）"""
+    import httpx
+
+    audio_b64 = base64.b64encode(audio_bytes).decode()
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.post(
+            f"{DASHSCOPE_BASE}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": f"data:audio/wav;base64,{audio_b64}",
+                                    "format": "wav",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"].strip()
+
+
+async def _ai_chat(api_key: str, user_content: list | str, model: str = AI_CHAT_MODEL) -> str:
+    """大模型对话（DashScope 兼容模式）：多模态，图像与纯文本统一走同一模型"""
+    import httpx
+
+    async with httpx.AsyncClient(timeout=45) as client:
+        r = await client.post(
+            f"{DASHSCOPE_BASE}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": model,
+                # 关闭深度思考（qwen3 系列默认开，会多花数秒）
+                "enable_thinking": False,
+                "messages": [
+                    {"role": "system", "content": AI_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_content},
+                ],
+            },
+        )
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"]
+
+
+def _parse_ai_action(raw: str) -> tuple[str, str]:
+    """从模型输出解析动作与回复（容忍 markdown 代码块包裹）"""
+    text = raw.strip()
+    if "```" in text:
+        # 剥离 ```json ... ``` 包裹
+        for seg in text.split("```"):
+            seg = seg.strip()
+            if seg.startswith("json"):
+                seg = seg[4:]
+            if "{" in seg:
+                text = seg
+                break
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            obj = json.loads(text[start:end + 1])
+            action = str(obj.get("action", "none")).strip()
+            if action not in ("gripper_grab", "gripper_release", "none"):
+                action = "none"
+            return action, str(obj.get("reply", "")).strip()
+        except json.JSONDecodeError:
+            pass
+    return "none", "指令解析失败，请重试"
+
+
+@app.post("/api/ai_command")
+async def api_ai_command(payload: dict):
+    """语音+视觉 → 大模型决策 → 直调现有抓取/释放接口（含分环节耗时测量）"""
+    api_key = str(payload.get("api_key") or "").strip() or os.environ.get(
+        "DASHSCOPE_API_KEY", ""
+    )
+    if not api_key:
+        return {"ok": False, "reply": "未配置 DashScope API Key"}
+
+    # 模型名可由前端传入（默认 qwen3.7-flash / qwen3-asr-flash）
+    chat_model = str(payload.get("chat_model") or "").strip() or AI_CHAT_MODEL
+    asr_model = str(payload.get("asr_model") or "").strip() or AI_ASR_MODEL
+
+    timings = {}  # 各环节耗时（秒），用于定位慢点
+    t0 = time.perf_counter()
+
+    # 1) 语音识别（可选 —— 前端也可直接传文本）
+    audio_b64 = payload.get("audio_b64")
+    transcript = str(payload.get("text") or "").strip()
+    if not transcript and audio_b64:
+        try:
+            audio = base64.b64decode(audio_b64)
+            t_asr = time.perf_counter()
+            transcript = await _qwen_asr(api_key, audio, asr_model)
+            timings["asr"] = round(time.perf_counter() - t_asr, 2)
+        except Exception as exc:
+            return {"ok": False, "reply": f"语音识别失败: {exc}"}
+    if not transcript:
+        return {"ok": False, "reply": "没有识别到语音内容"}
+
+    # 2) 组装多模态消息（相机帧 + 指令文本）
+    image_b64 = payload.get("image_b64")
+    if image_b64:
+        content = [
+            {"type": "image_url", "image_url": {
+                "url": f"data:image/jpeg;base64,{image_b64}"}},
+            {"type": "text", "text": f"语音指令: {transcript}"},
+        ]
+    else:
+        content = f"语音指令: {transcript}"
+
+    # 3) 大模型决策
+    try:
+        t_chat = time.perf_counter()
+        raw = await _ai_chat(api_key, content, chat_model)
+        timings["chat"] = round(time.perf_counter() - t_chat, 2)
+    except Exception as exc:
+        return {"ok": False, "reply": f"模型调用失败: {exc}"}
+    action, reply = _parse_ai_action(raw)
+
+    # 4) 执行动作 —— 直接调用现有接口（MCP 工具执行层）
+    executed = False
+    if action == "gripper_grab":
+        if not manager.connected:
+            reply = "电机未连接，无法抓取"
+        elif not manager.backend.enabled:
+            reply = "电机未使能，无法抓取"
+        else:
+            await manager.start_demo(
+                "grip_control",
+                {"torque_threshold": 0.5, "kp": 5.0},
+            )
+            executed = True
+    elif action == "gripper_release":
+        if not manager.connected:
+            reply = "电机未连接，无法释放"
+        else:
+            await manager.grip_release()
+            executed = True
+
+    timings["total"] = round(time.perf_counter() - t0, 2)
+    return {
+        "ok": True,
+        "transcript": transcript,
+        "action": action,
+        "executed": executed,
+        "reply": reply,
+        "timings": timings,
     }
 
 

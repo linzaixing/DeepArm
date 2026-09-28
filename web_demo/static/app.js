@@ -832,6 +832,215 @@ function log(level, msg) {
 }
 
 // =========================================================================
+// AI voice + vision control (DashScope + 千问)
+// =========================================================================
+let aiCamera = null;        // MediaStream
+let aiRecorder = null;      // MediaRecorder
+let aiRecording = false;
+let aiChunks = [];
+
+function aiSetStatus(html) {
+  $("aiStatus").innerHTML = html;
+}
+
+// 录音 blob → 16kHz 单声道 WAV（DashScope ASR 可靠支持的格式）
+async function blobToWav16k(blob) {
+  const buf = await blob.arrayBuffer();
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const decoded = await ctx.decodeAudioData(buf);
+  ctx.close();
+  const rate = 16000;
+  const len = Math.max(1, Math.ceil(decoded.duration * rate));
+  const offline = new OfflineAudioContext(1, len, rate);
+  const src = offline.createBufferSource();
+  src.buffer = decoded;
+  src.connect(offline.destination);
+  src.start();
+  const rendered = await offline.startRendering();
+  const data = rendered.getChannelData(0);
+  // Float32 → 16-bit PCM WAV
+  const header = new ArrayBuffer(44);
+  const v = new DataView(header);
+  const w = (off, s) => v.setUint32(off, s, true);
+  const ws = (off, s) => v.setUint16(off, s, true);
+  const str = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); w(4, 36 + data.length * 2); str(8, "WAVE");
+  str(12, "fmt "); w(16, 16); ws(20, 1); ws(22, 1); w(24, rate);
+  w(28, rate * 2); ws(32, 2); ws(34, 16);
+  str(36, "data"); w(40, data.length * 2);
+  const pcm = new Int16Array(data.length);
+  for (let i = 0; i < data.length; i++) {
+    const s = Math.max(-1, Math.min(1, data[i]));
+    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  const out = new Uint8Array(44 + pcm.length * 2);
+  out.set(new Uint8Array(header), 0);
+  out.set(new Uint8Array(pcm.buffer), 44);
+  return out;
+}
+
+// 抓取当前相机帧 → base64 JPEG（无前缀）
+// 压缩到 480x360 / quality 0.6 —— 判断抓/放动作不需要高清图，小图上传快、模型处理快
+function grabCameraFrame() {
+  const video = $("camVideo");
+  if (!aiCamera || video.readyState < 2) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = 480;
+  canvas.height = 360;
+  canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", 0.6).split(",")[1];
+}
+
+async function sendAICommand(audioWav) {
+  const apiKey = $("dashscopeKey").value.trim();
+  const stored = localStorage.getItem("dashscopeKey") || "";
+  if (!apiKey && !stored) {
+    aiSetStatus('<span class="err">请先输入 DashScope API Key</span>');
+    speak("请先输入 API Key");
+    return;
+  }
+  const image = grabCameraFrame();
+  const t0 = performance.now();
+  aiSetStatus("识别中…");
+  try {
+    const r = await fetch("/api/ai_command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        api_key: apiKey || stored,
+        audio_b64: audioWav,
+        image_b64: image,
+        chat_model: $("chatModelInput").value.trim(),
+        asr_model: $("asrModelInput").value.trim(),
+      }),
+    });
+    const data = await r.json();
+    if (!data.ok) {
+      aiSetStatus(`<span class="err">${data.reply}</span>`);
+      speak(data.reply);
+      return;
+    }
+    const actionNames = {
+      gripper_grab: "自动抓取",
+      gripper_release: "释放夹爪",
+      none: "无动作",
+    };
+    // 耗时分解：前端总耗时 = 上传+ASR+chat；帮助定位慢点
+    const tm = data.timings || {};
+    const parts = [];
+    if (tm.asr != null) parts.push(`语音识别 ${tm.asr}s`);
+    if (tm.chat != null) parts.push(`决策 ${tm.chat}s`);
+    if (tm.total != null) parts.push(`后端合计 ${tm.total}s`);
+    const feTotal = ((performance.now() - t0) / 1000).toFixed(1);
+    parts.push(`全程 ${feTotal}s`);
+    aiSetStatus(
+      `识别: <span class="ts-text">${data.transcript}</span>` +
+      ` → ${actionNames[data.action] || data.action} · ${data.reply}` +
+      `<br><span style="color:var(--text-dim,#8b93a5)">⏱ ${parts.join(" · ")}</span>`
+    );
+    log("info", `AI 指令: ${data.transcript} → ${data.action} (${parts.join(", ")})`);
+    speak(data.reply || actionNames[data.action] || "完成");
+  } catch (e) {
+    aiSetStatus(`<span class="err">请求失败: ${e}</span>`);
+  }
+}
+
+function initAIControl() {
+  // API Key 记忆
+  $("dashscopeKey").value = localStorage.getItem("dashscopeKey") || "";
+  $("dashscopeKey").addEventListener("change", () => {
+    localStorage.setItem("dashscopeKey", $("dashscopeKey").value.trim());
+  });
+
+  // 模型名记忆（留空 = 后端默认 qwen3.7-flash / qwen3-asr-flash）
+  $("chatModelInput").value = localStorage.getItem("aiChatModel") || "";
+  $("chatModelInput").addEventListener("change", () => {
+    localStorage.setItem("aiChatModel", $("chatModelInput").value.trim());
+  });
+  $("asrModelInput").value = localStorage.getItem("aiAsrModel") || "";
+  $("asrModelInput").addEventListener("change", () => {
+    localStorage.setItem("aiAsrModel", $("asrModelInput").value.trim());
+  });
+
+  // 相机开关
+  $("btnCamera").addEventListener("click", async () => {
+    if (aiCamera) {
+      // 关闭相机
+      aiCamera.getTracks().forEach((t) => t.stop());
+      aiCamera = null;
+      $("cameraBox").classList.remove("on");
+      $("btnCamera").textContent = "开启相机";
+      $("btnVoiceCmd").disabled = true;
+      return;
+    }
+    try {
+      aiCamera = await navigator.mediaDevices.getUserMedia({
+        video: { width: 640, height: 480 },
+      });
+      $("camVideo").srcObject = aiCamera;
+      $("cameraBox").classList.add("on");
+      $("btnCamera").textContent = "关闭相机";
+      $("btnVoiceCmd").disabled = false;
+      aiSetStatus("相机已开启。按「语音指令」说话，例如“抓取物体”、“打开夹爪”");
+    } catch (e) {
+      aiSetStatus(`<span class="err">相机开启失败: ${e.message}</span>`);
+    }
+  });
+
+  // 语音指令：点击开始录音，再点结束并发送
+  $("btnVoiceCmd").addEventListener("click", async () => {
+    if (aiRecording) {
+      // 停止录音 → 发送
+      aiRecording = false;
+      $("btnVoiceCmd").classList.remove("recording");
+      $("btnVoiceCmd").textContent = "🎤 语音指令";
+      if (aiRecorder && aiRecorder.state !== "inactive") aiRecorder.stop();
+      return;
+    }
+    if (!window.MediaRecorder) {
+      aiSetStatus('<span class="err">浏览器不支持录音</span>');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      aiChunks = [];
+      aiRecorder = new MediaRecorder(stream);
+      aiRecorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) aiChunks.push(ev.data);
+      };
+      aiRecorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (!aiChunks.length) {
+          aiSetStatus('<span class="err">没有录到声音</span>');
+          return;
+        }
+        try {
+          const wav = await blobToWav16k(new Blob(aiChunks));
+          // base64 (chunked 避免栈溢出)
+          let binary = "";
+          const chunk = 32768;
+          for (let i = 0; i < wav.length; i += chunk) {
+            binary += String.fromCharCode.apply(
+              null, wav.subarray(i, i + chunk)
+            );
+          }
+          await sendAICommand(btoa(binary));
+        } catch (e) {
+          aiSetStatus(`<span class="err">音频处理失败: ${e}</span>`);
+        }
+      };
+      aiRecorder.start();
+      aiRecording = true;
+      $("btnVoiceCmd").classList.add("recording");
+      $("btnVoiceCmd").textContent = "⏹ 停止并发送";
+      aiSetStatus("录音中… 再次点击结束");
+    } catch (e) {
+      aiSetStatus(`<span class="err">麦克风开启失败: ${e.message}</span>`);
+    }
+  });
+}
+
+// =========================================================================
 // init / wire up UI
 // =========================================================================
 function bindSlider(sliderId, valueId, fmt) {
@@ -1027,6 +1236,9 @@ async function init() {
   // gripper
   $("btnGrip").addEventListener("click", sendGripControl);
   $("btnGripRelease").addEventListener("click", () => send({ type: "grip_release" }));
+
+  // ---- AI voice + vision control ----
+  initAIControl();
 
   // log clear
   $("btnClearLog").addEventListener("click", () => { $("log").innerHTML = ""; });

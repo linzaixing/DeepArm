@@ -326,6 +326,31 @@
         <p class="hint">点击「抓取」：先自动寻找最大开合位置设为零点，再匀速闭合，检测到速度堵转即抓取成功。点击「释放」匀速打开。</p>
       </div>
 
+      <!-- 语音+视觉 AI 控制 -->
+      <div class="card gripper-card">
+        <h3>语音视觉 AI 控制</h3>
+        <div class="camera-box" id="cameraBox">
+          <video id="camVideo" autoplay playsinline muted></video>
+          <div class="cam-placeholder" id="camPlaceholder">相机未开启</div>
+        </div>
+        <label class="key-row">阿里 DashScope API Key
+          <input id="dashscopeKey" type="password" placeholder="sk-...（留空则用服务器环境变量 DASHSCOPE_API_KEY）" />
+        </label>
+        <div class="model-row">
+          <label class="key-row">对话模型
+            <input id="chatModelInput" type="text" placeholder="qwen3.7-flash" />
+          </label>
+          <label class="key-row">语音识别模型
+            <input id="asrModelInput" type="text" placeholder="qwen3-asr-flash" />
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="btnCamera" class="btn">开启相机</button>
+          <button id="btnVoiceCmd" class="btn btn-primary" disabled>🎤 语音指令</button>
+        </div>
+        <div id="aiStatus" class="ai-status">点击「开启相机」→ 输入 API Key → 按「语音指令」说话</div>
+      </div>
+
       <!-- 手柄控制 -->
       <div class="card">
         <h3>PS4 手柄控制</h3>

@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>六轴机械臂 网页控制台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- ===================== 顶部状态栏 + 常驻急停 ===================== -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">ARM-6</span>
+      <span class="title">六轴机械臂 网页控制台</span>
+    </div>
+    <div class="conn-state">
+      <span id="connBadge" class="badge badge-off">未连接</span>
+      <span id="modeBadge" class="badge badge-mode">模式: -</span>
+      <span id="enableBadge" class="badge badge-off">未使能</span>
+      <span id="hzBadge" class="badge">控制环: -- Hz</span>
+      <span id="hbBadge" class="badge">心跳: -- s</span>
+      <span id="wsBadge" class="badge badge-off">链路: 断开</span>
+    </div>
+    <button id="btnEstopTop" class="estop-btn" type="button" title="急停（需二次确认）">
+      <span class="estop-icon">⏹</span> 急停 ESTOP
+    </button>
+  </header>
+
+  <main class="layout">
+    <!-- ===================== 左栏：连接 + 安全 ===================== -->
+    <aside class="sidebar">
+      <!-- 连接配置 -->
+      <section class="card">
+        <h3>连接配置</h3>
+        <div class="radio-row">
+          <label class="row">
+            <input type="radio" name="connMode" value="sim" checked />
+            <span>仿真</span>
+          </label>
+          <label class="row">
+            <input type="radio" name="connMode" value="hardware" />
+            <span>真机</span>
+          </label>
+        </div>
+
+        <label>串口
+          <div class="inline">
+            <select id="portSel"><option value="">检测中…</option></select>
+            <button id="btnRefreshPorts" class="btn btn-mini" type="button">刷新</button>
+          </div>
+        </label>
+        <div class="grid2">
+          <label>波特率
+            <input id="baudrate" type="number" value="921600" step="1" min="9600" />
+          </label>
+          <label>腕部相机索引 <i>(臂上)</i>
+            <input id="cameraIndex" type="number" value="1" step="1" min="0" />
+          </label>
+        </div>
+        <!-- ⚠️ 同一相机不能被同一进程打开两次（后端会拒绝并给出原因），两路请配不同索引。
+             本机实测（逐索引抓帧看图定论）：
+               0 = 笔记本内置摄像头，宽视野桌面/人上半身 → 全局
+               1 = 外部 USB 相机，近景、视野被近物遮挡 → 臂上腕部
+               4 = OBS 虚拟摄像头（NV12，黑底 OBS 图标），不是真实相机，不要选 -->
+        <label>全局相机索引 <i>(留空 = 只显示腕部一路)</i>
+          <input id="cameraIndex2" type="number" value="0" step="1" min="0" placeholder="如 0" />
+        </label>
+        <div class="grid2">
+          <label>重力映射 JSON
+            <input id="mappingPath" type="text" value="arm_control/sign_mapping.json"
+                   title="sign_identify --solve 的辨识结果；真机柔顺/示教/语音抓取下降都依赖它。留空 = 用占位值（真机柔顺会被拒绝）"
+                   placeholder="arm_control/sign_mapping.json" />
+          </label>
+          <label>前馈总比例
+            <input id="gravityRatio" type="number" value="1.0" step="0.1" min="0" max="1.5" />
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="btnConnect" class="btn btn-primary" type="button">连接</button>
+          <button id="btnDisconnect" class="btn" type="button">断开</button>
+        </div>
+      </section>
+
+      <!-- 安全区（最醒目） -->
+      <section class="card safety-card">
+        <h3>安全 / 使能</h3>
+        <button id="btnEstop" class="estop-btn estop-block" type="button">
+          <span class="estop-icon">⏹</span> 急停 ESTOP
+        </button>
+
+        <div class="grid2">
+          <label>Kp <i>(Nm/rad)</i>
+            <input id="kp" type="number" value="30.0" step="1" min="0" />
+          </label>
+          <label>Kd <i>(Nm·s/rad)</i>
+            <input id="kd" type="number" value="1.0" step="0.1" min="0" />
+          </label>
+        </div>
+        <label>保守窗口 window <i>(可选；改小＝在实测全行程内收窄。默认值＝不收窄)</i>
+          <input id="window" type="number" value="0.6" step="0.05" min="0.01" />
+        </label>
+
+        <div class="btn-row">
+          <button id="btnEnable" class="btn btn-success" type="button">使能</button>
+          <button id="btnDisable" class="btn" type="button">失能</button>
+        </div>
+        <div class="btn-row">
+          <button id="btnSetWindow" class="btn" type="button">收窄活动窗口（可选）</button>
+        </div>
+
+        <label class="switch-row">
+          <input id="chkCompliant" type="checkbox" />
+          <span>柔顺模式（可手拖，需重力补偿）</span>
+        </label>
+
+        <div class="alert-head">
+          <h4>告警 / 错误</h4>
+          <button id="btnClearAlerts" class="btn btn-mini" type="button">清空</button>
+        </div>
+        <div id="alertList" class="alert-list"></div>
+      </section>
+    </aside>
+
+    <!-- ===================== 中栏：关节 + 夹爪 ===================== -->
+    <section class="main">
+      <section class="card">
+        <div class="card-head">
+          <h3>关节控制（ID1–ID5）</h3>
+          <div class="head-actions">
+            <label class="switch-row inline-switch">
+              <input id="chkRealtime" type="checkbox" />
+              <span>实时跟随（20Hz）</span>
+            </label>
+            <button id="btnHome" class="btn btn-mini" type="button">全部回位</button>
+          </div>
+        </div>
+        <div id="jointList" class="joint-list">
+          <div class="empty-hint">等待机械臂状态…（连接后自动加载关节）</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>夹爪（ID6）</h3>
+        <!-- ID6 就是 ID1–ID5 之外的第 6 个关节：**同一次「使能」一起上电、同一个控制环**，
+             这里把它的温度/故障也显示出来，便于和关节行对照，避免误判成「没使能」。 -->
+        <div class="stat-grid">
+          <div class="stat"><span>温度 / 故障</span><b id="gripHealth" class="small">-</b></div>
+        </div>
+        <div class="grip-row">
+          <div class="metric big"><span>实测角</span><b id="gripPos">0.000</b><i>rad</i></div>
+          <div class="metric big"><span>目标角</span><b id="gripTarget">0.000</b><i>rad</i></div>
+          <div class="metric big"><span>滑块设定</span><b id="gripSliderVal">0.000</b><i>rad</i></div>
+        </div>
+        <div class="btn-row">
+          <button id="btnGripOpen" class="btn btn-primary" type="button">张开</button>
+          <button id="btnGripClose" class="btn btn-primary" type="button">闭合</button>
+        </div>
+        <div class="slider">
+          <label>位置设定 <span class="val" id="gripSliderLabel">0.000</span></label>
+          <input id="gripSlider" type="range" min="0" max="1.7" step="0.005" value="0" />
+        </div>
+        <p class="hint">ID6 与 ID1–ID5 由**同一次「使能」一起上电**、走同一个控制环；手柄 L2/R2 控制开合。
+          滑块松手（change）后才发送位置指令，避免拖动过程中高频下发。</p>
+      </section>
+
+      <!-- 相机（放在中栏夹爪下方：这里横向空间更大，画面更清楚） -->
+      <section class="card">
+        <div class="card-head">
+          <h3>相机（腕部 / 全局 双路并列）</h3>
+          <div class="head-actions">
+            <select id="camSelect"
+                    title="只决定「视觉检测 / 对准抓取」用哪一路；两路画面始终同时显示">
+              <option value="wrist" selected>视觉用：腕部（臂上）</option>
+              <option value="global">视觉用：全局视野</option>
+            </select>
+            <button id="btnCamToggle" class="btn btn-mini" type="button">隐藏</button>
+          </div>
+        </div>
+        <!-- 左=腕部（臂上，抓取对准用） / 右=全局（宽视野，找目标用）；两路各一条独立 MJPEG，常显 -->
+        <div id="camBox" class="camera-box in-main dual">
+          <div id="camPaneWrist" class="cam-pane">
+            <img id="camImgWrist" src="/video.mjpg?cam=wrist" alt="腕部相机 MJPEG 视频流" />
+            <div id="camPhWrist" class="cam-placeholder hidden">无相机</div>
+            <span class="cam-tag">腕部（臂上）</span>
+          </div>
+          <div id="camPaneGlobal" class="cam-pane">
+            <img id="camImgGlobal" src="/video.mjpg?cam=global" alt="全局相机 MJPEG 视频流" />
+            <div id="camPhGlobal" class="cam-placeholder hidden">无相机</div>
+            <span class="cam-tag">全局视野</span>
+          </div>
+          <!-- 检测叠加层：JS 会把它移动进「视觉用」那一路的 pane 内（viewBox 固定 0..1000，
+               按 object-fit:cover 的同一变换换算），所以框只会落在被检测的那路画面上 -->
+          <svg id="visionOverlay" class="vision-overlay" viewBox="0 0 1000 1000"
+               preserveAspectRatio="none"></svg>
+        </div>
+        <div class="btn-row">
+          <button id="btnSnapshot" class="btn" type="button">抓拍</button>
+        </div>
+        <!-- 视觉检测（只「看见」，不驱动任何关节） -->
+        <div class="vision-row">
+          <label class="switch-row inline-switch">
+            <input id="chkVision" type="checkbox" />
+            <span>视觉检测</span>
+          </label>
+          <select id="visionPreset" title="目标颜色（HSV 阈值预设）">
+            <option value="red" selected>红色</option>
+            <option value="orange">橙色</option>
+            <option value="yellow">黄色</option>
+            <option value="green">绿色</option>
+            <option value="blue">蓝色</option>
+            <option value="custom">自定义（取色）</option>
+          </select>
+          <button id="btnVisionPick" class="btn btn-mini" type="button"
+                  title="点一下画面，取该点颜色作为阈值">取色</button>
+        </div>
+        <div class="stat-grid">
+          <div class="stat"><span>目标像素坐标</span><b id="visionPos" class="small">-</b></div>
+          <div class="stat"><span>面积 / 耗时</span><b id="visionMetric" class="small">-</b></div>
+        </div>
+        <!-- 对准并抓取（P3）：会真的驱动关节 —— 点按钮后弹窗二次确认 -->
+        <div class="btn-row">
+          <button id="btnVisionGrab" class="btn btn-success" type="button"
+                  title="用当前相机 + 当前颜色阈值做视觉伺服：探针微动估雅可比 → 迭代对准 → 下降 → 合爪。会真的动机械臂，必须先「使能」。">对准并抓取</button>
+          <label class="switch-row inline-switch"
+                 title="勾选 = 对准后沿世界 −Z 下降一小段并闭合夹爪；不勾 = 只对准，不下降、不动夹爪">
+            <input id="chkGrabDescend" type="checkbox" checked />
+            <span>对准后下降并闭合</span>
+          </label>
+        </div>
+        <p id="visionHint" class="hint vision-hint">勾选「视觉检测」后在画面上框出目标并给出像素坐标；检测只读相机，不驱动任何关节。</p>
+        <p class="hint">「对准并抓取」会真的动关节（探针微动 + 迭代伺服），必须先「使能」并在弹窗中确认；仿真模式下用 URDF 正解投影出的虚拟画面，不接真实相机。</p>
+      </section>
+
+      <!-- 语音控制（相机界面下方；参考 web_demo 的独立语音控制） -->
+      <section class="card">
+        <div class="card-head">
+          <h3>语音控制</h3>
+          <button id="btnAiRec" class="btn btn-mini" type="button">🎤 说指令</button>
+        </div>
+        <div class="grid2">
+          <label>DashScope API Key <i>(只存本机)</i>
+            <input id="aiKey" type="password" autocomplete="off"
+                   value="sk-f2f9a568b36946d8ad4eb777bfcaa6a6" placeholder="sk-..." />
+          </label>
+          <label>视觉用相机
+            <select id="aiCamSelect">
+              <option value="wrist" selected>腕部（臂上）</option>
+              <option value="global">全局视野</option>
+            </select>
+          </label>
+        </div>
+        <p id="aiStatus" class="ai-status">先「连接」机械臂，再点「说指令」开始录音，再点一次结束并发送。</p>
+        <div class="stat-grid">
+          <div class="stat"><span>识别文本</span><b id="aiTranscript" class="small">-</b></div>
+          <div class="stat"><span>意图</span><b id="aiAction">-</b></div>
+        </div>
+        <label class="switch-row">
+          <input id="aiForce" type="checkbox" />
+          <span>跳过发送前确认（force）</span>
+        </label>
+        <div id="aiLog" class="ai-log"></div>
+        <p class="hint">语音只做「意图解析」，真正的运动仍由限幅器决定；急停按钮永远可用。</p>
+      </section>
+    </section>
+
+    <!-- ===================== 右栏：示教 + 手柄 ===================== -->
+    <aside class="sidebar right">
+      <!-- 示教 -->
+      <section class="card">
+        <h3>示教录制 / 回放</h3>
+        <div class="stat-grid">
+          <div class="stat"><span>状态</span><b id="teachState">idle</b></div>
+          <div class="stat"><span>已记录点</span><b id="teachN">0</b></div>
+          <div class="stat"><span>时长</span><b id="teachDur">0.0</b><i>s</i></div>
+          <div class="stat"><span>备注</span><b id="teachNotes" class="small">-</b></div>
+        </div>
+        <div class="btn-row">
+          <button id="btnRecStart" class="btn btn-success" type="button">开始记录</button>
+          <button id="btnRecPause" class="btn" type="button">暂停</button>
+        </div>
+        <div class="btn-row">
+          <button id="btnRecResume" class="btn" type="button">继续</button>
+          <button id="btnRecStop" class="btn btn-danger" type="button">停止并保存</button>
+        </div>
+        <label>标记说明
+          <div class="inline">
+            <input id="markLabel" type="text" placeholder="如：拿起" />
+            <button id="btnMark" class="btn btn-mini" type="button">打标记</button>
+          </div>
+        </label>
+
+        <div class="alert-head">
+          <h4>轨迹列表</h4>
+          <button id="btnListTraj" class="btn btn-mini" type="button">刷新</button>
+        </div>
+        <div class="replay-opt">
+          <label>速度
+            <select id="replaySpeed">
+              <option value="0.5">0.5×</option>
+              <option value="1.0" selected>1.0×</option>
+              <option value="2.0">2.0×</option>
+            </select>
+          </label>
+          <label>循环
+            <input id="replayLoop" type="number" value="1" min="1" max="99" step="1" />
+          </label>
+        </div>
+        <div id="trajList" class="traj-list"><div class="empty-hint">暂无轨迹</div></div>
+        <div class="btn-row">
+          <button id="btnReplayStop" class="btn btn-danger" type="button">停止回放</button>
+        </div>
+      </section>
+
+      <!-- 手柄 -->
+      <section class="card">
+        <div class="card-head">
+          <h3>手柄控制</h3>
+          <label class="switch-row inline-switch">
+            <input id="gpEnable" type="checkbox" />
+            <span>启用</span>
+          </label>
+        </div>
+        <div class="stat-grid">
+          <div class="stat"><span>手柄</span><b id="gpStatus">未连接</b></div>
+          <div class="stat"><span>速度档</span><b id="gpSpeed">中 (0.50)</b></div>
+        </div>
+        <div class="stat-grid">
+          <div class="stat"><span>当前模式</span><b id="gpMode">关节（正运动学）</b></div>
+        </div>
+        <!-- 夹爪（ID6）状态：手柄用 L2/R2 控制开合，所以要能看到它现在在哪、目标在哪 -->
+        <div class="stat-grid">
+          <div class="stat"><span>夹爪 ID6 实测 / 目标</span><b id="gpGrip">-- / --</b></div>
+        </div>
+        <div class="gp-mapping">
+          <div class="gp-row"><b>左Y</b> ID1 底座回转</div>
+          <div class="gp-row"><b>左X</b> ID2 大臂</div>
+          <div class="gp-row"><b>右Y</b> ID3 小臂</div>
+          <div class="gp-row"><b>右X</b> ID4 腕部回转</div>
+          <div class="gp-row"><b>R1/L1</b> ID5 腕部俯仰</div>
+          <div class="gp-row"><b>L2</b> 夹爪张开（ID6）</div>
+          <div class="gp-row"><b>R2</b> 夹爪闭合（ID6）</div>
+          <div class="gp-row"><b>×</b> 切换速度档</div>
+          <div class="gp-row"><b>○</b> 回零位</div>
+          <div class="gp-row"><b>□</b> 切换 关节/笛卡尔</div>
+          <div class="gp-row"><b>笛卡尔模式</b> 左Y 径向伸缩 / 左X 绕基座回转 / 右Y 升降 / 右X 工具自转 / 方向键 ←→ 俯仰</div>
+          <div class="gp-row"><b>Options</b> 松开所有点动</div>
+          <div class="gp-row"><b>Share</b> 急停</div>
+        </div>
+        <p class="hint">□ 可在「关节（正运动学）」（默认）与「笛卡尔（逆运动学）」间切换；笛卡尔模式需已使能、非柔顺，且「重力映射 JSON」为已辨识的 sign_mapping.json，否则会被后端拒绝并保持关节模式。</p>
+        <div id="gpDebug" class="gp-debug hidden">
+          <div class="gp-debug-line"><span>轴</span><b id="gpAxes">-</b></div>
+          <div class="gp-debug-line"><span>按键</span><b id="gpButtons">-</b></div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- ===================== 底部：协议调试 ===================== -->
+  <details class="debug-bar">
+    <summary>协议调试（最近 50 条收发 JSON）</summary>
+    <div class="debug-tools">
+      <label class="switch-row inline-switch">
+        <input id="debugToggle" type="checkbox" />
+        <span>启用记录</span>
+      </label>
+      <button id="btnClearDebug" class="btn btn-mini" type="button">清空</button>
+    </div>
+    <div id="debugLog" class="debug-log"></div>
+  </details>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
