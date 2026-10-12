@@ -26,6 +26,11 @@
 
   const GP_DEADZONE = 0.12;   // 摇杆死区
   const GP_SEND_INTERVAL = 50; // 手柄点动节流：20Hz
+  // ---- RCM 定点旋转（2026-10-11）----
+  // droll/dpitch 角速度上限（rad/s），与后端 `app.py::RCM_ANG_VEL` 一致，改了必须两边同步。
+  const RCM_ANG_VEL = 1.0;
+  // rcm_jog 发送节奏：30Hz（33ms/帧），与 App 端 JoyJogEffect 同节奏（含回中零帧）。
+  const RCM_SEND_INTERVAL = 33;
   const RT_SEND_INTERVAL = 50; // 滑块「实时跟随」节流：20Hz
   const JOG_REPEAT_MS = 50;    // 点动按钮按住连发周期
 
@@ -39,6 +44,7 @@
     mode: "sim",
     enabled: false,
     compliant: false,
+    gravityTrimDragging: false,  // 用户正在拖「重力补偿微调」滑条（挡住状态回写）
     teaching: "idle",
     cameraAvailable: true,
     camHidden: false,
@@ -72,6 +78,11 @@
       cartMode: false,      // 当前是否笛卡尔（逆运动学）模式（以服务端快照为准）
       cartWant: false,      // □ 切换的目标态（乐观更新，被拒后随快照回滚）
       lastCartTs: 0,        // 上一次笛卡尔下发时刻（算每帧 dt）
+      bias: null,           // 摇杆轴静态偏置（启用时自动校准，ax() 里扣除）
+      calib: null,          // 校准累积器 {n, sum[4]}；null=未在校准
+      rcmMode: false,       // 当前是否定点旋转（RCM）模式（以服务端快照为准）
+      rcmWant: false,       // RCM 切换的目标态（乐观更新，被拒后随快照回滚）
+      lastRcmTs: 0,         // 上一次 rcm_jog 下发时刻（算每帧 dt）
     },
   };
 
@@ -177,11 +188,28 @@
     switch (msg.type) {
       case "state": onState(msg); break;
       case "log": alertLog(msg.level || "info", msg.msg || ""); break;
+      case "temp_alarm": onTempAlarm(msg); break;
+      case "grasp_result": onGraspResult(msg); break;
       case "traj_list": renderTrajList(msg.files || []); break;
       case "camera": updateCamera(msg); break;
       case "ok": alertLog("info", (msg.action ? "[" + msg.action + "] " : "") + (msg.msg || "ok")); break;
       default: break;
     }
+  }
+
+  /**
+   * 夹爪闭合抓取检测结果（服务端 `_monitor_gripper_grasp` 广播）。
+   * 网页上做两件事：日志轻提示（不用翻日志就能看到结果）+ **语音播报** ——
+   * 服务端 text 已是现成文案（「已夹到物体/未夹到物体」等），App 端同名事件
+   * 走 TTS，网页此前漏了播报。
+   * ⚠️ 浏览器策略：speechSynthesis 必须用户**先与页面交互过**才出声，未交互/
+   *    不支持时静默失败（speak 内部 try/catch），绝不能影响控制。
+   */
+  function onGraspResult(msg) {
+    if (msg.grasped === true) alertLog("info", msg.text || "夹爪闭合：已夹到物体");
+    else if (msg.grasped === false) alertLog("warn", msg.text || "夹爪闭合：未夹到物体");
+    else alertLog("warn", msg.text || "夹爪闭合：状态未知");
+    speak(msg.text, 1.0);
   }
 
   // ---------------------------------------------------------------- 状态渲染
@@ -212,6 +240,12 @@
       S.gp.cartWant = st.cart_mode;
       updateGpMode();
     }
+    // 定点旋转（RCM）同样以服务端为准：与笛卡尔互斥，进一个会被另一个自动顶掉
+    if (typeof st.rcm_mode === "boolean") {
+      S.gp.rcmMode = st.rcm_mode;
+      S.gp.rcmWant = st.rcm_mode;
+      updateGpMode();
+    }
     S.teaching = st.teaching || "idle";
 
     // 顶部徽标
@@ -235,11 +269,128 @@
     renderRec(st.rec || null);
     updateErrors(st.errors || []);
     updateCamera(st.camera || null);
+    updateTempBanner(st);
 
     // 柔顺模式开关以服务端为准（后端拒绝时会自动弹回）
     $("chkCompliant").checked = S.compliant;
 
+    // 重力补偿微调滑条以服务端回显为准（连接/重连后不丢；用户正在拖动时不抢）
+    if (typeof st.gravity_ratio === "number" && st.gravity_ratio > 0
+        && !S.gravityTrimDragging) {
+      const gt = $("gravityTrim");
+      gt.value = st.gravity_ratio;
+      $("gravityTrimVal").textContent = st.gravity_ratio.toFixed(2);
+    }
+
     syncButtons();
+  }
+
+  // ---------------------------------------------------------------- 电机温度报警
+  /** 与后端 `app.py::TEMP_ALARM_C` 一致；改了必须两边一起改 */
+  const TEMP_ALARM_C = 60.0;
+
+  /**
+   * 温度报警**弹窗**（后端 `_check_temp_alarm` 推来的 `temp_alarm` 事件）。
+   *
+   * ⚠️ 刻意**不用 `alert()`**：`alert` 会阻塞 JS 主线程 —— 弹窗期间页面完全不刷新
+   *    （状态看不见、按钮点不动），而温度报警恰恰是「还要继续盯着设备」的场景。
+   *
+   * ⚠️ 这张卡片是**纯提示层**：整层连卡片本身都是 `pointer-events: none`，
+   *    **在几何上不可能挡住任何点击**（两轮真机实测：右上角版盖住过顶部急停、
+   *    右下角版盖住过 ID3 点动按钮 —— 见 style.css 的说明）。现在它按需求改到
+   *    **屏幕正中心**（遮挡面更大），所以这条约束只更重要，不能改成可点击。
+   *    报警不会因为弹窗消失而消失：状态由上方那条**由实时温度算出来**的常驻横幅负责。
+   *
+   * 时序（需求）：**闪烁 5s** 后自动消失；两次弹窗之间**最短 20s**（冷却期内只更新
+   * 横幅与日志，不重复弹）—— 温度报警是 IID 型事件，不按时间节流重复推。
+   * 闪烁由 CSS（`.temp-modal-box` 的 `temp-blink` 动画）负责，这里只管 5s 后隐藏。
+   */
+  const TEMP_POPUP_MS = 5000;
+  /** 两次弹窗之间的**最短间隔**（ms） */
+  const TEMP_POPUP_MIN_INTERVAL_MS = 20000;
+  let tempPopupTimer = null;
+  let tempPopupLastAt = 0;
+  /** 上一帧是否已经处于「有过热电机」状态（用于横幅的冷→热上升沿判据） */
+  let tempBannerHot = false;
+
+  /**
+   * 显示温度报警弹窗（**后端事件与横幅上升沿共用这一个出口**）。
+   *
+   * ⚠️ 为什么不能只靠后端事件：`app.py::_check_temp_alarm` 是**边沿触发**的
+   *    （只在「某电机刚越过阈值」时推一次），于是下面两种情况就只剩横幅、永不弹窗：
+   *      1. 机械臂**失能**时过热 —— 旧版巡检被 `and self.enabled` 卡住，事件压根不推；
+   *      2. 报警早已发生、页面才刚连上/刚刷新。
+   *    真机 2026-09-29 实测正是这样：ID3 63℃ 只在日志和横幅里，弹窗从未出现。
+   *    所以改成**两条路都通向这里**：
+   *      * 后端 `temp_alarm` 事件（最快，带逐关节明细）；
+   *      * 横幅的「冷 → 热」上升沿（每帧由实时温度算出，绝不丢）。
+   *    20s 冷却在这里统一把关，两条路同时到达也只弹一次。
+   */
+  function showTempPopup(bodyText) {
+    const box = $("tempModal");
+    if (!box) return;
+    const now = Date.now();
+    // 最短 20s 间隔：冷却期内**只**刷横幅/日志，不重复弹（否则「每来一条报警就重弹」）
+    if (now - tempPopupLastAt < TEMP_POPUP_MIN_INTERVAL_MS) return;
+    tempPopupLastAt = now;
+    const body = $("tempModalBody");
+    if (body) body.textContent = bodyText;
+    box.hidden = false;
+    // 5s 后自动消失（闪烁由 CSS 的 temp-blink 负责，随 display:none 自然停止）
+    if (tempPopupTimer) clearTimeout(tempPopupTimer);
+    tempPopupTimer = setTimeout(function () {
+      tempPopupTimer = null;
+      box.hidden = true;
+    }, TEMP_POPUP_MS);
+  }
+
+  function onTempAlarm(msg) {
+    const text = msg.text || "电机温度超过阈值";
+    alertLog(msg.level === "alarm" ? "warn" : "info", text);
+    if (msg.level !== "alarm") return;
+    const temps = msg.temps || {};
+    // 关节名从最近一帧状态里取（后端 snap.joints[].name），不在前端硬编码一份
+    const names = {};
+    for (const j of (S.lastState && S.lastState.joints) || []) names[j.id] = j.name;
+    const lines = (msg.ids || []).map(function (m) {
+      return "  " + (names[m] || ("ID" + m)) + " = " + fmt1(temps[String(m)]) + " ℃";
+    });
+    showTempPopup(text + (lines.length ? "\n\n" + lines.join("\n") : ""));
+  }
+
+  /**
+   * 温度报警**常驻横幅**：**由每一帧状态里的 temp 直接算出来**，而不是靠事件。
+   *
+   * 这样温度降回阈值以下就自己消失，不会因为丢了一条「恢复」事件而永远挂着；
+   * 弹窗被关掉后它也仍然在，报警不会被「点掉了事」。
+   */
+  function updateTempBanner(st) {
+    const el = $("tempBanner");
+    if (!el) return;
+    const hot = [];
+    for (const j of st.joints || []) {
+      if (typeof j.temp === "number" && isFinite(j.temp) && j.temp >= TEMP_ALARM_C) {
+        hot.push((j.name || ("ID" + j.id)) + " " + fmt1(j.temp) + "℃");
+      }
+    }
+    const g = st.gripper;
+    if (g && typeof g.temp === "number" && isFinite(g.temp) && g.temp >= TEMP_ALARM_C) {
+      hot.push((g.name || "ID6 夹爪") + " " + fmt1(g.temp) + "℃");
+    }
+    if (hot.length) {
+      const t = $("tempBannerText");
+      const text = "电机温度过高：" + hot.join("、")
+        + "（阈值 " + TEMP_ALARM_C + "℃，已超过请降低负载或暂停使用）";
+      if (t) t.textContent = text;
+      el.hidden = false;
+      // 「冷 → 热」上升沿补一次弹窗：这是**不依赖后端事件**的那条兜底路径，
+      // 专门覆盖「失能时过热」「报警发生在前、页面刷新在后」两种情况
+      // （详见 showTempPopup 的说明；20s 冷却在那里统一把关）。
+      if (!tempBannerHot) showTempPopup(text);
+    } else {
+      el.hidden = true;
+    }
+    tempBannerHot = hot.length > 0;
   }
 
   /** 用 loop_count 变化量估算控制环频率 */
@@ -472,6 +623,52 @@
     $("teachN").textContent = rec.n != null ? rec.n : 0;
     $("teachDur").textContent = fmt1(rec.duration);
     $("teachNotes").textContent = rec.notes || "-";
+  }
+
+  // ---- 示教录制总开关（2026-09-28 用户要求：增加一个启用选项控制是否启动） ----
+  /**
+   * 为什么不直接让「开始记录」可用：点它会**立刻把机械臂切进柔顺拖拽示教**
+   * （零刚度、可手拖），只想点动/调参时误触就是危险动作。所以默认**不勾选**，
+   * 必须显式启用后录制的按钮才可点。
+   *
+   * ⚠️ 取消勾选时若正在录制，**先停止并保存**再禁用按钮：否则录制会在后台一直跑，
+   *    而所有能停它的按钮都变灰了 —— 用户就被锁死了（这与「急停不弹确认」同一个思路：
+   *    别让安全/收尾动作被 UI 状态挡住）。
+   */
+  const TEACH_REC_BTNS = ["btnRecStart", "btnRecPause", "btnRecResume",
+                          "btnRecStop", "btnMark"];
+  const TEACH_NOT_ENABLED_MSG = "示教录制未启用：请先勾选「启用示教录制」";
+
+  function teachEnabled() {
+    const el = $("chkTeachEnabled");
+    return !!(el && el.checked);
+  }
+
+  function teachState() {
+    const el = $("teachState");
+    return (el && el.textContent) ? el.textContent.trim() : "idle";
+  }
+
+  function updateTeachGate() {
+    const on = teachEnabled();
+    for (const id of TEACH_REC_BTNS) {
+      const el = $(id);
+      if (el) el.disabled = !on;
+    }
+    if (!on && teachState() === "recording") {
+      send({ type: "record", action: "stop" });
+      alertLog("warn", "已取消「启用示教录制」：正在进行的录制已停止并保存");
+    }
+  }
+
+  /** 录制类指令的统一出口：未启用就不下发（按钮虽已禁用，这里再挡一层） */
+  function sendRecord(action, label) {
+    if (!teachEnabled()) {
+      alertLog("warn", TEACH_NOT_ENABLED_MSG);
+      return false;
+    }
+    send({ type: "record", action, label });
+    return true;
   }
 
   // ---- 错误列表（服务端 errors 数组：只补「本页没见过」的那些） ----
@@ -874,16 +1071,17 @@
     while (el.childNodes.length > 20) el.removeChild(el.lastChild);
   }
 
-  /** 语音播报（浏览器 TTS；不支持/被拦截时静默跳过，不影响控制） */
-  function speak(text) {
+  /** 语音播报（浏览器 TTS；不支持/被拦截时静默跳过，不影响控制）。
+   *  rate 可选：默认 1.15（AI 对话）；状态类播报（抓取结果等）传 1.0 更稳。 */
+  function speak(text, rate) {
     const synth = window.speechSynthesis;
     if (!synth || !text) return;
     try {
-      synth.cancel();
+      synth.cancel();          // 先清队列再播，防止多条结果排队连播
       synth.resume();
       const u = new SpeechSynthesisUtterance(String(text));
       u.lang = "zh-CN";
-      u.rate = 1.15;
+      u.rate = rate || 1.15;
       synth.speak(u);
     } catch (e) { /* 播报失败无所谓 */ }
   }
@@ -1207,9 +1405,12 @@
    *    回调里同步调用，任何一句抛错（DOM 缺失、Map 被换类型等）都会让异常逃到
    *    rAF 回调之外 —— 浏览器只在控制台留一行，用户看到的就是「点了急停页面就不动了」。
    *    现在即使前半段出错，`send()` 也一定会被调用。
+   *
+   * ⚠️ **不弹确认框**（2026-09-28 用户指出）：`confirm()` 会阻塞到用户点掉，
+   *    紧急情况下这就是不可接受的延迟。权衡很明显 —— 误触急停只是要重新使能，
+   *    延误急停可能是撞机或伤人。按了就停，事后靠日志区分「误触/真急停」。
    */
   function doEstop() {
-    if (!confirm("确认执行【急停 ESTOP】？\n将立即停止所有运动并进入安全状态。")) return;
     try {
       stopAllJog();
     } catch (e) {
@@ -1231,9 +1432,9 @@
   }
 
   function doDisable() {
-    if (!confirm("失能后机械臂会因重力下坠，请确认已支撑好。\n\n是否继续失能？")) return;
-    send({ type: "disable" });
-    alertLog("warn", "请求失能");
+    if (!confirm("失能前机械臂将先回到初始位置（限速运动数秒），到位后自动断电。\n\n是否继续？")) return;
+    send({ type: "home_disable" });
+    alertLog("warn", "请求「先回初始位置再失能」");
   }
 
   // ---------------------------------------------------------------- 轨迹列表
@@ -1288,8 +1489,16 @@
 
   function updateGpMode() {
     const el = $("gpMode");
-    if (!el) return;
-    el.textContent = S.gp.cartMode ? "笛卡尔（逆运动学）" : "关节（正运动学）";
+    // 三态：关节（默认）/ 笛卡尔 / 定点旋转（RCM）——互斥，以服务端快照为准
+    const modeText = S.gp.rcmMode ? "定点旋转（RCM）"
+      : (S.gp.cartMode ? "笛卡尔（逆运动学）" : "关节（正运动学）");
+    if (el) el.textContent = modeText;
+    // RCM 开关的文本与高亮态：开 = 蓝底高亮（与急停等按钮的 btn 类区分开）
+    const btn = $("btnRcmToggle");
+    if (btn) {
+      btn.textContent = "定点旋转（RCM）：" + (S.gp.rcmMode ? "开" : "关");
+      btn.classList.toggle("rcm-on", S.gp.rcmMode);
+    }
   }
 
   function gpFrame(ts) {
@@ -1319,6 +1528,29 @@
     const dt = S.gp.lastTs ? clamp((ts - S.gp.lastTs) / 1000, 0, 0.1) : 0.016;
     S.gp.lastTs = ts;
 
+    // ---- 摇杆偏置自动校准（启用后约 0.7s，期间不发任何点动帧）----
+    // PS4 摇杆静置常带 0.1+ 漂移，超过死区（0.12）会被当成「一直在推」——
+    // 关节模式里表现为 ID1/ID2 等被持续单向点动（2026-10-11 真机 bug）。
+    // 做法：启用后采集各轴静止均值作为偏置，之后 ax() 一律扣除。
+    if (!S.gp.bias) {
+      const raw = [0, 1, 2, 3].map((i) => gp.axes[i] || 0);
+      if (raw.some((v) => Math.abs(v) > 0.45)) {
+        // 校准期间碰了摇杆 → 重新计时（保证采到的是「静止均值」）
+        S.gp.calib = null;
+      }
+      if (!S.gp.calib) S.gp.calib = { n: 0, sum: [0, 0, 0, 0] };
+      const c = S.gp.calib;
+      c.n += 1;
+      for (let i = 0; i < 4; i++) c.sum[i] += raw[i];
+      if (c.n === 1) alertLog("info", "手柄: 校准摇杆中（不要碰摇杆）…");
+      if (c.n >= 45) {
+        S.gp.bias = c.sum.map((s) => s / c.n);
+        S.gp.calib = null;
+        alertLog("info", "手柄: 摇杆校准完成（偏置 " + S.gp.bias.map((b) => b.toFixed(2)).join(" / ") + "）");
+      }
+      return;   // 校准未完成前绝不下发点动
+    }
+
     // 扳机判定（L1/L2/R1/R2 都是**模拟量**）：
     //   1) 标准映射下手柄把它们报成 button 6/7（以及 L1/R1 = 4/5），值 0~1；
     //   2) 少数非标准映射根本不报这些 button，只把它们放在 axes 上（静息 -1、踩满 +1）。
@@ -1344,10 +1576,22 @@
     };
     const btn = (i) => trigVal(i) > TRIG_PRESS;
 
-    // ×（button 0）切换速度档
-    if (btn(0) && !S.gp.prevButtons[0]) {
+    // △（button 3）切换速度档
+    if (btn(3) && !S.gp.prevButtons[3]) {
       S.gp.speedIdx = (S.gp.speedIdx + 1) % SPEED_LEVELS.length;
       updateGpSpeed();
+    }
+    // ×（button 0）「所有电机先回零再失能」：全部关节（含夹爪 ID6）先回到使能时
+    //    记录的起始位姿，等各关节收敛到位或超时后**再失能**。
+    //    ⚠️ 带确认：失能后机械臂不再出力（若不在起始位姿支撑点仍可能下坠）。
+    //    与 ○ 的区别：○ 只回位、保持使能；× 是「回位 + 断电」的收工动作。
+    if (btn(0) && !S.gp.prevButtons[0]) {
+      if (confirm("确认执行【所有电机先回零再失能】？\n\n机械臂会先回到使能时的起始位姿，"
+                  + "到位（或超时）后自动失能、不再出力。")) {
+        stopAllJog();
+        send({ type: "home_disable" });
+        alertLog("warn", "手柄: 所有电机先回零再失能（到位后自动失能）");
+      }
     }
     // ○（button 1）回零位（回到使能时记录的位姿，由限幅器缓慢逼近）
     if (btn(1) && !S.gp.prevButtons[1]) {
@@ -1369,7 +1613,7 @@
       stopAllJog();
       alertLog("info", "手柄: 松开所有点动");
     }
-    // Share（button 8）急停（带确认）
+    // Share（button 8）急停（按下**立即**执行，不弹确认）
     if (btn(8) && !S.gp.prevButtons[8]) doEstop();
     // L2（button 6）→ 夹爪张开；R2（button 7）→ 夹爪闭合
     // ⚠️ 夹爪是**位置式**指令（不是点动），所以用**边沿触发**：按住只发一次，
@@ -1379,14 +1623,37 @@
 
     for (let i = 0; i < gp.buttons.length; i++) S.gp.prevButtons[i] = btn(i);
 
-    const ax = (i) => gp.axes[i] || 0;
+    const ax = (i) => {
+      const b = S.gp.bias;
+      const v = (gp.axes[i] || 0) - (b ? (b[i] || 0) : 0);
+      return clamp(v, -1, 1);
+    };
     const dz = (v) => (Math.abs(v) < GP_DEADZONE ? 0 : v);
     const speed = SPEED_LEVELS[S.gp.speedIdx].f;
     const maxVel = S.cfg.max_vel || 0.5;
     const maxStep = S.cfg.max_step || 0.02;
     const t = performance.now();
 
-    if (S.gp.cartMode) {
+    if (S.gp.rcmMode) {
+      // ---- 定点旋转（RCM）：右摇杆 → droll/dpitch，30Hz 连发（含回中零帧）----
+      // 末端姿态绕「进入时刻的夹爪尖端」旋转（该点在空间中不动）；与笛卡尔互斥，
+      // 服务端进一个自动退另一个。轮盘/关节的累积量在这里同样不适用，先清掉。
+      // 符号：右摇杆推右 = roll 正（工具自转）、推上 = pitch 正（绕工具局部 X），
+      // 与笛卡尔分支「右X 工具自转」的直觉一致。
+      S.gp.accum.clear();
+      if (t - S.gp.lastFlush >= RCM_SEND_INTERVAL) {
+        const dtSend = clamp((t - (S.gp.lastRcmTs || (t - RCM_SEND_INTERVAL))) / 1000,
+                             0.001, 0.1);
+        S.gp.lastRcmTs = t;
+        S.gp.lastFlush = t;
+        // 每帧角增量 = 轴值 × RCM_ANG_VEL × 速度档 × dt（服务端还会再钳一次）
+        const droll = dz(ax(2)) * RCM_ANG_VEL * speed * dtSend;
+        const dpitch = -dz(ax(3)) * RCM_ANG_VEL * speed * dtSend;
+        // 30Hz 连发（含回中零帧）：与 App 端 cart_jog 同节奏；服务端对零帧短路，
+        // 不求逆解、目标不动 —— 连发保证松手后服务端立刻收到「停」。
+        send({ type: "rcm_jog", droll: droll, dpitch: dpitch, dt: dtSend, factor: speed });
+      }
+    } else if (S.gp.cartMode) {
       // ---- 笛卡尔（逆运动学）：摇杆原始量直接送后端，由后端做 DLS 逆解并下发 ----
       // 关节模式下的「累积 + 逐关节 jog」在这里完全不适用，先清掉累积量。
       S.gp.accum.clear();
@@ -1399,26 +1666,29 @@
           const b = gp.buttons[i];
           return (b && (b.pressed || (b.value || 0) > 0.5)) ? 1 : 0;
         };
-        send({
-          type: "cart_jog",
-          axes: {
-            lx: dz(ax(0)), ly: dz(ax(1)),      // 左摇杆：径向（推上=远离基座）/ 切向回转
-            rx: dz(ax(2)), ry: dz(ax(3)),      // 右摇杆：工具自转 / 末端升降
-            hx: down(15) - down(14),           // 方向键 ←→：工具俯仰 pitch
-            hy: 0,
-          },
-          dt: dtSend,
-          factor: speed,
-        });
+        const axes = {
+          lx: dz(ax(0)), ly: dz(ax(1)),      // 左摇杆：径向（推上=远离基座）/ 切向回转
+          rx: dz(ax(2)), ry: dz(ax(3)),      // 右摇杆：工具自转 / 末端升降
+          hx: down(15) - down(14),           // 方向键 ←→：工具俯仰 pitch
+          hy: 0,
+        };
+        // ⚠️ **零输入不发**：`cart_jog` 是增量式（每帧 Δq 叠加到目标），没有输入就
+        //    没有增量，本不需要下发。旧版无条件 20Hz 下发会让后端每帧都做一次逆解 +
+        //    `set_target`；在映射/标定不正确（`p_cur` 已在工作空间盒外）时，那个
+        //    「回盒内」的幽灵速度会让机械臂在**零输入下自己蠕动**（2026-09-29 事故现象）。
+        //    与关节模式一致：无输入 → 不发（见下方 moves 循环里的 `if (!m[1]) continue;`）。
+        if (axes.lx || axes.ly || axes.rx || axes.ry || axes.hx) {
+          send({ type: "cart_jog", axes: axes, dt: dtSend, factor: speed });
+        }
       }
     } else {
       // ---- 关节（正运动学）模式：行为与原来完全一致 ----
-      // 摇杆映射（向上为轴负值 → 取负）
+      // 摇杆映射（左摇杆：左右→ID1 底座回转 / 上下→ID2 大臂）
       const moves = [
-        [1, -dz(ax(1))],  // 左摇杆 Y → ID1 底座回转
-        [2, dz(ax(0))],   // 左摇杆 X → ID2 大臂
+        [1, -dz(ax(0))],  // 左摇杆 X（左右）→ ID1 底座回转（方向取反）
+        [2, dz(ax(1))],   // 左摇杆 Y（上下）→ ID2 大臂（方向取反）
         [3, -dz(ax(3))],  // 右摇杆 Y → ID3 小臂
-        [4, dz(ax(2))],   // 右摇杆 X → ID4 腕部回转
+        [4, -dz(ax(2))],  // 右摇杆 X → ID4 腕部回转（方向与旧版相反）
         [5, dz(trigVal(5) - trigVal(4))], // R1/L1 → ID5（模拟量：右扳机减左扳机）
       ];
       for (const m of moves) {
@@ -1545,6 +1815,20 @@
       send({ type: "set_compliant", on });
       alertLog("info", "请求柔顺模式: " + (on ? "开" : "关") + "（若未做重力补偿，后端可能拒绝）");
     });
+
+    // 重力补偿微调滑条：拖动只改显示，松手（change）才下发 —— 20Hz 的状态回显
+    // 不与本地拖动抢值（S.gravityTrimDragging 挡住 onState 的回写）。
+    $("gravityTrim").addEventListener("input", () => {
+      $("gravityTrimVal").textContent = parseFloat($("gravityTrim").value).toFixed(2);
+    });
+    $("gravityTrim").addEventListener("pointerdown", () => { S.gravityTrimDragging = true; });
+    $("gravityTrim").addEventListener("change", () => {
+      const r = parseFloat($("gravityTrim").value) || 1.0;
+      send({ type: "set_gravity_ratio", ratio: r });
+      alertLog("info", "重力补偿微调 → " + r.toFixed(2)
+        + "（柔顺下坠→调大、上飘→调小；根治请重跑 sign_identify 辨识）");
+      S.gravityTrimDragging = false;
+    });
     $("btnClearAlerts").addEventListener("click", () => { $("alertList").innerHTML = ""; });
 
     // ---- 关节 ----
@@ -1621,24 +1905,38 @@
     }
 
     // ---- 示教 ----
-    $("btnRecStart").addEventListener("click", () => send({ type: "record", action: "start", label: "" }));
-    $("btnRecPause").addEventListener("click", () => send({ type: "record", action: "pause" }));
-    $("btnRecResume").addEventListener("click", () => send({ type: "record", action: "resume" }));
-    $("btnRecStop").addEventListener("click", () => send({ type: "record", action: "stop" }));
+    // 总开关：勾选/取消都立刻重算按钮可用性（取消时会顺带停掉进行中的录制）
+    $("chkTeachEnabled").addEventListener("change", updateTeachGate);
+    $("btnRecStart").addEventListener("click", () => sendRecord("start", ""));
+    $("btnRecPause").addEventListener("click", () => sendRecord("pause"));
+    $("btnRecResume").addEventListener("click", () => sendRecord("resume"));
+    $("btnRecStop").addEventListener("click", () => sendRecord("stop"));
     $("btnMark").addEventListener("click", () => {
-      send({ type: "record", action: "mark", label: $("markLabel").value || "" });
-      $("markLabel").value = "";
+      if (sendRecord("mark", $("markLabel").value || "")) $("markLabel").value = "";
     });
+    updateTeachGate();   // 初值：未勾选 → 录制按钮置灰
     $("btnListTraj").addEventListener("click", () => send({ type: "list_traj" }));
     $("btnReplayStop").addEventListener("click", () => send({ type: "replay_stop" }));
 
     // ---- 手柄 ----
+    // 定点旋转（RCM）开关：点击只发请求，回显以服务端快照 rcm_mode 为准
+    // （进门门禁拒绝 / 与笛卡尔互斥被顶掉时，快照会把按钮弹回实际状态）。
+    $("btnRcmToggle").addEventListener("click", () => {
+      const on = !S.gp.rcmWant;
+      S.gp.rcmWant = on;
+      send({ type: "set_rcm_mode", on });
+      alertLog("info", "手柄: 请求" + (on ? "进入" : "退出") + "定点旋转（RCM）模式");
+    });
     $("gpEnable").addEventListener("change", () => {
       S.gp.enabled = $("gpEnable").checked;
       S.gp.lastTs = 0;
+      // 每次启用都重新校准摇杆偏置：PS4 摇杆静置常带 0.1+ 的漂移，超过死区
+      // 会被当成「一直在推」→ 关节模式里 ID1 被持续点动（2026-10-11 真机 bug）。
+      S.gp.bias = null;
+      S.gp.calib = null;
       $("gpDebug").classList.toggle("hidden", !S.gp.enabled);
       if (!S.gp.enabled) stopAllJog();
-      alertLog("info", "手柄控制: " + (S.gp.enabled ? "已启用" : "已关闭"));
+      alertLog("info", "手柄控制: " + (S.gp.enabled ? "已启用（正在校准摇杆，约 1 秒内不要碰摇杆）" : "已关闭"));
     });
     updateGpSpeed();
 

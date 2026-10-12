@@ -162,6 +162,20 @@ label input[type="radio"], label input[type="checkbox"] {
 .switch-row input[type="checkbox"] { width: 16px; height: 16px; flex: 0 0 auto; }
 .inline-switch { margin-top: 0; white-space: nowrap; }
 
+/* 重力补偿微调滑条（柔顺模式的现场应急手段） */
+.trim-row { margin-top: 10px; padding: 8px; background: var(--bg-soft);
+  border: 1px solid var(--border); border-radius: 6px; }
+.trim-row > label { display: block; margin: 0 0 4px; font-size: 13px; color: var(--text); }
+.trim-row > label i { color: var(--text-dim, #94a3b8); font-style: normal; font-size: 11px; }
+.trim-slider { display: flex; align-items: center; gap: 8px; }
+.trim-slider input[type="range"] { flex: 1; accent-color: var(--accent); }
+.trim-slider b { min-width: 42px; text-align: right; font-family: var(--mono, monospace);
+  font-size: 13px; color: var(--accent); }
+.trim-hint { margin: 6px 0 0; font-size: 11px; line-height: 1.5;
+  color: var(--text-dim, #94a3b8); }
+.trim-hint code { font-family: var(--mono, monospace); font-size: 10px;
+  color: var(--text); word-break: break-all; }
+
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .inline { display: flex; gap: 6px; align-items: stretch; }
 .inline select, .inline input { flex: 1; }
@@ -186,6 +200,8 @@ label input[type="radio"], label input[type="checkbox"] {
 .btn-primary { background: rgba(34, 211, 238, 0.14); border-color: var(--accent); color: #67e8f9; }
 .btn-success { background: rgba(34, 197, 94, 0.16); border-color: var(--green); color: #4ade80; }
 .btn-danger { background: rgba(229, 72, 77, 0.16); border-color: var(--red); color: #fca5a5; }
+/* RCM 定点旋转开关的「开」高亮态（2026-10-11）：与 btn-primary 同族的蓝高亮 */
+.btn.rcm-on { background: rgba(34, 211, 238, 0.14); border-color: var(--accent); color: #67e8f9; }
 .btn-mini { flex: 0 0 auto; min-width: 48px; padding: 4px 10px; font-size: 12px; }
 .btn-row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 
@@ -212,7 +228,7 @@ label input[type="radio"], label input[type="checkbox"] {
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 6px 8px;
-  height: 150px;
+  height: 340px;          /* 2026-10-11 用户要求放大拉长（原 150px） */
   overflow-y: auto;
   font-family: var(--mono);
   font-size: 12px;
@@ -502,4 +518,75 @@ label input[type="radio"], label input[type="checkbox"] {
   .joint-metrics { grid-template-columns: repeat(3, 1fr); }
   .joint-ctrl { flex-direction: column; align-items: stretch; }
   .topbar { flex-wrap: wrap; }
+}
+
+/* ---------------- 电机温度报警 ---------------- */
+/* 常驻横幅：只要还有电机 ≥ 阈值就一直在（不依赖「恢复」事件，见 app.js::updateTempBanner） */
+.temp-banner {
+  position: sticky;
+  /* 顶栏是 `position: sticky; top: 0` 且高约 85px —— 横幅要贴在它**下面**，
+     否则滚动时横幅会钻到顶栏底下、把顶栏的急停/徽标遮住。 */
+  top: 85px;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: rgba(229, 72, 77, 0.16);
+  border-bottom: 1px solid var(--red);
+  color: #ffd7d8;
+  font-weight: 600;
+}
+.temp-banner-icon { font-size: 16px; }
+
+/* 弹窗：**红色卡片，覆盖在屏幕正中心**（需求：正中心 + 持续 5s 后消失 + 最短 20s 间隔）。
+   ⚠️ 整层仍保持 `pointer-events: none`（含卡片本身）：
+   1. 第一版放右上角 → `elementFromPoint` 实测**盖住了顶部急停按钮**；
+   2. 第二版挪到右下角 → 实测盖住了右栏 ID3 的 `-0.05/-0.01` 点动按钮；
+   3. 现在按需求移到**正中心**——遮挡面最大，所以**更必须**保持不可点击，
+      否则它在几何上会挡住中心区域的一切按钮（急停/使能/回零都在这一带）。
+      报警状态由上方那条常驻横幅持续显示，不靠弹窗「留在屏幕上」来提醒。 */
+.temp-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 9999;
+  width: min(520px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.temp-modal-box {
+  background: #c0392b;
+  border: 2px solid #ff6b5e;
+  border-radius: 10px;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.6);
+  padding: 18px 22px;
+  color: #fff;
+  /* 需求：**闪烁** 5s 后消失 —— 淡入一次，再持续闪烁（JS 5s 后把整层 hidden，
+     动画随 `display:none` 自然停止，不需要额外停止动画的代码）。 */
+  animation: temp-pop 0.18s ease-out, temp-blink 0.6s ease-in-out 0.18s infinite;
+}
+@keyframes temp-pop {
+  from { transform: scale(0.94); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+@keyframes temp-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+.temp-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #fff;
+  font-size: 20px;
+  font-weight: 700;
+  margin-bottom: 10px;
+}
+.temp-modal-icon { font-size: 22px; }
+.temp-modal-body {
+  font-size: 15px;
+  line-height: 1.7;
+  color: #fff;
+  white-space: pre-wrap;
 }

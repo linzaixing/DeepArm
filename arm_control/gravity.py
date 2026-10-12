@@ -35,6 +35,29 @@ PD 只负责修正残差。这也是灵足 EDULITE_A3 SDK 的做法
    URDF 的**绝对**力矩比真机大 1.8~5 倍（实测 α = ID2 0.56 / ID3 0.60 / ID5 0.20），
    不乘 α 就是**过补**：方向对，但推力过大，臂会往"抬升"方向窜。
 
+   ⚠️ **2026-09-29 末端朝向修正后，上面那组 α 已失效，必须重新辨识。**
+   `URDF_armv001_a3tip.urdf` 的 `tip_mount_joint` 由 `rpy=+1.5708` 改为 `−1.5708`
+   （原来把 EL05 电机 + 夹爪整段转进腕内 148 mm，是"夹爪装反"）。末端质量
+   （a3_l6_motor 0.657 kg + a3_gripper_jaw 0.05 kg，合计 0.707 kg）的质心因此
+   外移约 148 mm，`τ_urdf(q)` 的**数值和相位**都变了。同口径复采样对比
+   （300 组随机位形 + 中性位姿，见 `sign_identify.tau_urdf_at` 的算法）：
+
+   | 关节 | \|τ_urdf\| 修正后/修正前（中位） | 中性位姿 τ_urdf 前 → 后 |
+   |------|-------------------------------|------------------------|
+   | ID1  | —（≈0）                        | 0 → 0                  |
+   | ID2  | 0.95                          | +1.770 → +0.941        |
+   | ID3  | 0.87                          | +5.985 → +5.156        |
+   | ID4  | 0.31                          | −0.004 → −0.004        |
+   | ID5  | 0.31                          | +1.196 → +0.367        |
+
+   * **符号未翻**（前后同号比例 ID2 0.997 / ID3 0.984 / ID4 0.993 / ID5 1.000）
+     → `sign` 与 `m0` 沿用旧结果即可；
+   * **幅度变了**（ID5/ID4 约 ×0.31、ID3 ×0.87、ID2 ×0.95）
+     → `scale`（α）**必须重跑 `sign_identify --record` + `--solve --out`**，
+     否则 ID5/ID4 会**过补 3 倍**（臂往抬升方向窜）。按中性位姿粗估，
+     新 α 量级约 ID2 ≈1.05 / ID3 ≈0.70 / ID5 ≈0.65（**仅供心里有数，不要直接填**，
+     必须以真机辨识结果为准）。
+
 ⚠️ 当前状态：映射链路（sign + m0 + 幅度 α）已接通，但**默认值仍是占位**（全 +1 / 全 0 / 全 1）。
 URDF 已做**末端等效替换**（`arm_control/urdf/URDF_armv001_a3tip.urdf`：删除实机
 不存在的 `sixth_joint`，末端改用 EDULITE_A3 的 EL05 末端电机 + 夹爪），模型恰好是
@@ -125,6 +148,8 @@ DEFAULT_ZERO_OFFSET = {mid: 0.0 for mid in ARM_JOINT_IDS}
 #: 电机 ID → **前馈力矩幅度缩放**（来源：`sign_identify --solve` 的 `scale`，即 α）
 #: ⚠️ 占位全 1.0。URDF 的绝对幅度与真机差 **1.8~5 倍**（实测 α = ID2 0.56 / ID3 0.60 /
 #: ID5 0.20）→ 不缩放会给出**过大**的前馈（方向对但过补，臂会往"抬升"方向窜）。
+#: ⚠️ 2026-09-29 修正夹爪朝向后 τ_urdf 已变（ID5/ID4 ×0.31、ID3 ×0.87、ID2 ×0.95），
+#: **上面这组 α 作废**，必须重跑 `sign_identify --solve --out` —— 见本模块文件头注释。
 DEFAULT_TAU_SCALE = {mid: 1.0 for mid in ARM_JOINT_IDS}
 
 #: 「sign 必须可信」的关节，其余关节的 sign 对重力前馈无实质影响：
@@ -191,7 +216,22 @@ def load_mapping(path: str, require_solvable: bool = False) -> dict:
                 "关键关节 ID{} 的 sign 未判可信，拒绝用于重力前馈 —— "
                 "先补采差异大的姿态重跑 `sign_identify --solve`".format(bad)
             )
-    return {"sign": sign, "m0": m0, "scale": scale, "solvable": solvable}
+    out = {"sign": sign, "m0": m0, "scale": scale, "solvable": solvable}
+    # 2026-10-10 起 `sign_mapping.json` 可携带「软件零位」字段（zero_calib 写入）：
+    #   * home_motor —— 用户软件零位姿态的电机读数（q_rel = sign×(m − home_motor)）
+    #   * home_q     —— 同一姿态的 URDF 关节角（raw 不折圈，m0 + sign×home_q == home_motor）
+    # 两者都是**记录/展示**字段：m0 恒为 URDF 运动学锚点，绝不因零位标定而改动，
+    # 因此这里只透传给展示类消费者（如 arm_web 快照的 qz），不参与重力前馈计算。
+    for key in ("home_motor", "home_q"):
+        raw_k = raw.get(key)
+        if not isinstance(raw_k, dict):
+            continue
+        try:
+            out[key] = {int(mid): float(v) for mid, v in raw_k.items()
+                        if math.isfinite(float(v))}
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def motor_limits_from_soft(sign: dict, m0: dict, soft_limits: dict = None) -> dict:
@@ -424,6 +464,28 @@ class GravityCompensator:
         if q_by_id:
             for mid, val in q_by_id.items():
                 self._smoothed[mid] = float(val)
+
+    def set_ratio(self, ratio: float):
+        """
+        运行时调整前馈总比例（网页/App「重力补偿微调」滑条的落点）。
+
+        为什么能**动态生效**：`compute()` 每次调用都现读 `self.ratio`
+        （τ_ff = τ_urdf × sign × tau_scale × self.ratio），而挂在 `Arm` 上的
+        provider 闭包持有的是**本实例**（`make_provider` → `self.compute`），
+        不是 ratio 的快照 —— 所以改这个属性，下一控制周期立即生效，
+        不需要重新 attach。
+
+        Args:
+            ratio: 新的前馈总比例。须为**有限非负数**（0 = 关前馈）；
+                   范围限制（如 0.3~2.5）由上层调用方按场景把关。
+
+        Raises:
+            ValueError: ratio 非有限数或为负（保持原值不变）。
+        """
+        r = float(ratio)
+        if not math.isfinite(r) or r < 0.0:
+            raise ValueError("ratio={} 非法（须为 ≥0 的有限数）".format(ratio))
+        self.ratio = r
 
     def compute(self, q_by_id: dict, smooth: bool = True) -> dict:
         """

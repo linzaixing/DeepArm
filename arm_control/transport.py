@@ -125,6 +125,9 @@ class ATTransport:
         self._ser = None
         self._lock = threading.Lock()
         self._rx_buf = bytearray()
+        #: 收到的原始字节累计数。`_rx_buf` 会按 `\r\n` 被消费掉，所以判断
+        #: 「这轮到底有没有回话」只能靠这个计数（见 `handshake`）。
+        self._rx_total = 0
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -237,6 +240,7 @@ class ATTransport:
             if not chunk:
                 continue
             self._rx_buf += chunk
+            self._rx_total += len(chunk)
 
             while True:
                 idx = self._rx_buf.find(AT_END)
@@ -363,17 +367,111 @@ class ATTransport:
     # 握手
     # ------------------------------------------------------------------
     def handshake(self, retries: int = 5, timeout: float = 0.3) -> bool:
-        """发送 AT+AT 握手帧，收到任意 AT 帧即认为成功"""
+        """发送 AT+AT 握手帧，收到**任意应答**即认为成功。
+
+        ⚠️ 2026-09-29 实测修正：灵足适配器对 `AT+AT` 回的是 `OK\\r\\n`，
+        它**不是**合法 AT 帧（没有 `AT` 头），`parse_at_frame` 必然返回 None。
+        旧实现回退判断看的是 `self._rx_buf.startswith(AT_HEADER)`，但
+        `_read_frame_locked` 已经把这 4 个字节按 `\\r\\n` 整段消费掉了 ——
+        `_rx_buf` 此时一定是空的，**这个分支永远不可能命中**，于是适配器明明
+        正常应答、`handshake()` 却恒返回 False（`stage0_detect` 因此会误判）。
+        改为用 `_rx_total` 计数判断「这一轮到底有没有收到字节」。
+        """
         with self._lock:
             for _ in range(retries):
+                self._rx_total = 0
                 self._write_locked(HANDSHAKE_FRAME)
                 deadline = time.time() + timeout
                 while time.time() < deadline:
-                    parsed = self._read_frame_locked(deadline)
-                    if parsed is not None:
+                    if self._read_frame_locked(deadline) is not None:
                         return True
-                # 握手的应答可能不是标准帧（例如回显 "AT+AT"），单独判断
-                if len(self._rx_buf) >= 2 and self._rx_buf.startswith(AT_HEADER):
-                    self._rx_buf = bytearray()
+                if self._rx_total > 0:
                     return True
             return False
+
+
+if __name__ == "__main__":
+    # 串口 / CAN 链路体检：全程只发只读帧（ATTransport 以 read_only=True 构造），
+    # **不会改变任何电机状态**。
+    #
+    # ⚠️ 为什么需要它：`_connect_hardware` 连不上时给出的那条报错里写着
+    # 「本机可用 `python -m arm_control.transport` 自动扫描」，但本模块此前
+    # **没有 `__main__`** —— 跑出来什么都不打印，等于没有这个手段。
+    #
+    # 关键设计：把「电机全静默」拆成两种**可区分**的结论 ——
+    #   串口收到了原始字节 → 适配器活着，问题在 CAN 侧（接线/终端电阻/电机供电）
+    #   串口一个字节都没有 → 适配器自己就没回话（换错线/供电/波特率/没插到 CAN 口）
+    # 这两类在 `_connect_hardware` 的报错里长得一模一样，用户没法据此决定查哪一根线。
+    import argparse
+
+    from .protocol import ParamIndex
+
+    ap = argparse.ArgumentParser(
+        description="串口/CAN 链路体检（只发只读帧，不改变任何电机状态）")
+    ap.add_argument("--port", help="指定串口（如 COM10）；不给则自动扫描全部串口")
+    ap.add_argument("--baudrate", type=int, default=921600, help="默认 921600")
+    ap.add_argument("--ids", default="1,2,3,4,5,6", help="要探测的电机 ID，默认 1~6")
+    args = ap.parse_args()
+
+    ids = [int(x) for x in args.ids.split(",") if x.strip()]
+
+    ports = list_serial_ports()
+    print("串口设备（{} 个）:".format(len(ports)))
+    for dev, desc in ports:
+        print("    {:<8} {}".format(dev, desc))
+    if not ports:
+        print("❌ 一个串口都没有 —— 适配器没被系统识别：换 USB 口 / 装 CH340 驱动")
+        raise SystemExit(1)
+
+    port = args.port
+    if not port:
+        print("\n自动扫描中（逐口只读探测，可能要几十秒）…")
+        port, _ = find_at_port(baudrate=args.baudrate, probe_id=ids[0], verbose=True)
+        if port is None:
+            print("❌ 没有任何串口能读到电机 —— 见上面的逐口明细")
+            raise SystemExit(2)
+        print("✅ 命中：{}".format(port))
+
+    tr = ATTransport(port=port, baudrate=args.baudrate, read_only=True)
+    try:
+        tr.open()
+    except Exception as exc:  # noqa: BLE001
+        print("❌ 打不开 {}：{}".format(port, exc))
+        print("   多半被别的进程占着：先断开网页端/App 的连接，或重启服务端")
+        raise SystemExit(3)
+
+    # 先单独确认「适配器自己活着吗」。灵足适配器对 AT+AT 会回 "OK\r\n"（非 AT 帧），
+    # 这一步把两种「全静默」彻底分开 —— 否则它们在报错文案里长得一模一样：
+    #   适配器有应答 + 电机全静默 → 串口与适配器都正常，问题在 **CAN 侧**
+    #   适配器也无应答             → 查适配器供电 / 线 / USB 口 / 波特率
+    adapter_alive = tr.handshake(retries=2, timeout=0.4)
+    print("适配器自检（AT+AT 握手）: {}".format(
+        "✅ 有应答 —— 串口与适配器正常" if adapter_alive
+        else "❌ 无应答 —— 适配器未就绪"))
+
+    print("\n{} @ {} 逐 ID 只读探测:".format(port, args.baudrate))
+    answered = 0
+    for mid in ids:
+        _idx, val = tr.read_param(mid, ParamIndex.RUN_MODE, timeout=0.4)
+        ok = val is not None
+        answered += ok
+        print("    ID{:<2} {}".format(mid, "应答 run_mode={}".format(val) if ok else "无应答"))
+    tr.close()
+
+    print("\n结论:")
+    if answered:
+        print("    ✅ {}/{} 个电机有应答 —— 串口与 CAN 都通".format(answered, len(ids)))
+    elif adapter_alive:
+        print("    ⚠️ 适配器正常应答，但电机**全静默** → 串口、适配器、波特率都没问题，")
+        print("       问题在 **CAN 侧**，按这个顺序查：")
+        print("         ① CAN_H / CAN_L 是否接反或松动（在机械臂那一端也要看）")
+        print("         ② 两端 120Ω 终端电阻")
+        print("         ③ **电机驱动板是否真的上电**（电源开关开了 ≠ 电机与 CAN 收发器有电，")
+        print("            有些板子的 CAN 收发器是独立供电的）")
+        print("         ④ 两端一起断电重上电")
+        print("         ⑤ 机械臂上的 CAN 支路是否断在中间（多关节串联时中间一个插头松了会全静默）")
+    else:
+        print("    ❌ 适配器自己也无应答 → 问题在「电脑↔适配器」这一段：")
+        print("         ① 是否插到了机械臂的 CAN 口（而不是 UART/调试口）")
+        print("         ② 适配器供电 / USB 接触（换一个 USB 口，注意 COM 号会变）")
+        print("         ③ 波特率 {} 是否为该适配器实际值".format(args.baudrate))

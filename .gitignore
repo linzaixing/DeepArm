@@ -215,3 +215,19 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---- 2026-10-12: 本地环境/产物/备份不入库 ----
+.trae/
+.venv311/
+lerobot_robot_arm311/
+lerobot_teleoperator_arm311/
+arm_web/logs/
+arm_web/trajectories/
+arm_control/urdf/URDF_armv001_a3tip_viewer/
+arm_control/urdf/URDF_armv001_a3tip_viewer.zip
+arm_control/sign_mapping.json.bak-*
+arm_control/sign_mapping.json.saved-*
+arm_control/sign_mapping.pre-merge-*.json
+arm_control/sign_mapping.solve*.json
+__pycache__/
+*.pyc

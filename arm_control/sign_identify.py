@@ -61,6 +61,12 @@ URDF 关节角 q 与电机读数 m 之间差一个仿射映射::
 
 用法::
 
+    # 推荐：清空全部历史样本，从头一次性录完所有姿态（按 q 退出才落盘）
+    python -m arm_control.sign_identify --record --fresh
+
+    # 拟合并输出结果（注意：--out 会整体覆盖映射文件，跑完需甄别合并、只取 scale）
+    python -m arm_control.sign_identify --solve --out arm_control\sign_mapping.solve_new.json
+
     # 采集 1 个姿态（使能 → 静态保持 → 读 6 关节位置+力矩 → 失能）
     python -m arm_control.sign_identify --record
 
@@ -763,6 +769,44 @@ def save_samples(samples, path=SAMPLES_PATH):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
+def fresh_reset(path=SAMPLES_PATH):
+    """--fresh 会话开始：清空样本文件（写入空样本表），返回空样本列表。
+
+    为什么立即清空：--fresh 的语义就是「丢弃全部历史、从头录」——先把文件
+    清成 0 条，即使会话中途异常退出，也不会残留旧数据和新数据混在一起。
+    """
+    save_samples([], path)
+    return []
+
+
+def persist_samples(samples, path, fresh, final):
+    """
+    采集会话的落盘策略（cmd_record 与离线自检共用同一份口径）：
+
+    * 累加模式（默认，向后兼容）：每采完一个姿态**立即**落盘（历史行为）
+    * --fresh：文件已在会话开始时被 `fresh_reset` 清空，会话中途**不落盘**；
+      会话结束（按 q 退出 / 采满 --poses 自然结束）时把本次样本**一次性**写入
+
+    Args:
+        samples: 当前会话累计的全部样本（fresh 下不含历史）
+        path:    样本文件路径
+        fresh:   是否 --fresh 模式
+        final:   是否会话结束（按 q / 采满）
+
+    Returns:
+        True 表示本次调用实际写了文件
+    """
+    if fresh:
+        if final and samples:
+            save_samples(samples, path)
+            return True
+        return False
+    if not final:
+        save_samples(samples, path)
+        return True
+    return False
+
+
 def load_survey_zero(path=SURVEY_PATH):
     """读测绘结果里的「零位」读数（ID1/ID4 的 m0 约定值就取它）"""
     if not os.path.isfile(path):
@@ -940,6 +984,11 @@ def cmd_record(args):
         return 4
 
     samples = load_samples(args.file)
+    if args.fresh:
+        n_old = len(samples)
+        samples = fresh_reset(args.file)
+        print("\n[fresh] 已清空样本文件（丢弃 {} 条历史样本），从头录制。".format(n_old))
+        print("[fresh] 本次所有姿态只在按 q 退出后一次性落盘。")
     zero_survey, _ = load_survey_zero(args.survey)
     if zero_survey:
         print("\n[帧核对] 当前只读读数 vs 测绘「零位」（若姿态不同则不必相等）：")
@@ -1016,9 +1065,12 @@ def cmd_record(args):
                     print("       样本仍会保存，但拟合时该关节可能被判为不可判，建议重采")
 
                 samples.append(sample)
-                save_samples(samples, args.file)
                 new_count += 1
-                print("  已保存（累计 {} 个样本）→ {}".format(len(samples), args.file))
+                if persist_samples(samples, args.file, args.fresh, final=False):
+                    print("  已保存（累计 {} 个样本）→ {}".format(len(samples), args.file))
+                else:
+                    print("  已暂存（本次 {} 个，按 q 退出后一次性落盘）".format(
+                        len(samples)))
             finally:
                 if wd is not None:
                     wd.stop()
@@ -1042,6 +1094,10 @@ def cmd_record(args):
             except Exception:  # noqa: BLE001
                 pass
         transport.close()
+
+    if persist_samples(samples, args.file, args.fresh, final=True):
+        print("  [fresh] 会话结束，已一次性落盘 {} 个样本 → {}".format(
+            len(samples), args.file))
 
     print("\n" + "=" * 74)
     print("  本次新增 {} 个样本，累计 {} 个 → {}".format(new_count, len(samples), args.file))
@@ -1278,6 +1334,47 @@ def selftest():
         if os.path.isfile(tmp):
             os.remove(tmp)
 
+    # 5b) --fresh 落盘策略：预置 2 条历史 → 清空为 0 → 录 1 条（不落盘）
+    #     → 按 q 退出一次性保存 → 文件恰 1 条；对照：累加模式即时落盘
+    tmp_fresh = os.path.join(_HERE, "_selftest_fresh_samples.json")
+    try:
+        hist = [
+            {"timestamp": "h1", "kp": 80.0, "kd": 2.0, "stable": True,
+             "positions_motor": {1: 0.1}, "mech_pos": {1: 0.1},
+             "torque_nm": {1: 1.0}, "velocity_rad_s": {1: 0.0}},
+            {"timestamp": "h2", "kp": 80.0, "kd": 2.0, "stable": True,
+             "positions_motor": {1: 0.2}, "mech_pos": {1: 0.2},
+             "torque_nm": {1: 2.0}, "velocity_rad_s": {1: 0.0}},
+        ]
+        save_samples(hist, tmp_fresh)
+        check("fresh 前置：历史样本恰 2 条", len(load_samples(tmp_fresh)) == 2)
+
+        cur = fresh_reset(tmp_fresh)          # --fresh 会话开始：清空
+        check("fresh 清空后文件 0 条", os.path.isfile(tmp_fresh)
+              and len(load_samples(tmp_fresh)) == 0 and cur == [])
+
+        cur.append({"timestamp": "n1", "kp": 80.0, "kd": 2.0, "stable": True,
+                    "positions_motor": {1: 0.3}, "mech_pos": {1: 0.3},
+                    "torque_nm": {1: 3.0}, "velocity_rad_s": {1: 0.0}})
+        wrote = persist_samples(cur, tmp_fresh, fresh=True, final=False)
+        check("fresh 会话中途不落盘", not wrote and len(load_samples(tmp_fresh)) == 0)
+
+        wrote = persist_samples(cur, tmp_fresh, fresh=True, final=True)  # 按 q 退出
+        back = load_samples(tmp_fresh)
+        check("fresh 按 q 退出后文件恰 1 条",
+              wrote and len(back) == 1 and abs(back[0]["torque_nm"][1] - 3.0) < 1e-12,
+              back)
+
+        cur.append({"timestamp": "n2", "kp": 80.0, "kd": 2.0, "stable": True,
+                    "positions_motor": {1: 0.4}, "mech_pos": {1: 0.4},
+                    "torque_nm": {1: 4.0}, "velocity_rad_s": {1: 0.0}})
+        wrote = persist_samples(cur, tmp_fresh, fresh=False, final=False)
+        check("累加模式（不加 --fresh）每姿态即时落盘（向后兼容）",
+              wrote and len(load_samples(tmp_fresh)) == 2)
+    finally:
+        if os.path.isfile(tmp_fresh):
+            os.remove(tmp_fresh)
+
     # 5) Pinocchio 可用性 + 端到端合成数据恢复
     print("  [INFO] pinocchio 可用：{}".format(PINOCCHIO_AVAILABLE))
     comp = GravityCompensator()
@@ -1374,12 +1471,25 @@ def selftest():
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+class _HelpFmt(argparse.ArgumentDefaultsHelpFormatter,
+                argparse.RawDescriptionHelpFormatter):
+    """保留 epilog 换行的同时保留各参数的 (default: xxx) 后缀"""
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="力矩辨识：解出各关节的 URDF 符号 sign 与零位偏移 m0",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        epilog="推荐流程（arm311 环境，先在网页控制台断开串口释放 COM）：\n"
+               "  D:\\ProgramData\\Anaconda3\\envs\\arm311\\python.exe -m arm_control.sign_identify --record --fresh\n"
+               "  D:\\ProgramData\\Anaconda3\\envs\\arm311\\python.exe -m arm_control.sign_identify --solve --out arm_control\\sign_mapping.solve_new.json\n"
+               "--record --fresh：清空全部历史样本、从头一次性录完所有姿态，按 q 退出才落盘；\n"
+               "不加 --fresh 则保留旧的逐姿态累加行为。",
+        formatter_class=_HelpFmt,
     )
     p.add_argument("--record", action="store_true", help="采集静态姿态样本（会使能电机）")
+    p.add_argument("--fresh", action="store_true",
+                   help="--record 时清空样本文件从头录；本次全部姿态在按 q 退出后"
+                        "一次性落盘（不加则累加历史样本，每姿态即时落盘）")
     p.add_argument("--solve", action="store_true", help="用已采样本拟合（离线）")
     p.add_argument("--list", action="store_true", help="查看已采样本")
     p.add_argument("--selftest", action="store_true", help="离线自检（不接硬件）")

@@ -21,10 +21,16 @@
       <span id="hbBadge" class="badge">心跳: -- s</span>
       <span id="wsBadge" class="badge badge-off">链路: 断开</span>
     </div>
-    <button id="btnEstopTop" class="estop-btn" type="button" title="急停（需二次确认）">
+    <button id="btnEstopTop" class="estop-btn" type="button" title="急停：按下立即停止，无需确认">
       <span class="estop-icon">⏹</span> 急停 ESTOP
     </button>
   </header>
+
+  <!-- 温度报警常驻横幅：由每一帧状态里的 temp 直接算出来，温度降回就自动消失 -->
+  <div id="tempBanner" class="temp-banner" hidden>
+    <span class="temp-banner-icon">🌡</span>
+    <span id="tempBannerText"></span>
+  </div>
 
   <main class="layout">
     <!-- ===================== 左栏：连接 + 安全 ===================== -->
@@ -113,6 +119,17 @@
           <span>柔顺模式（可手拖，需重力补偿）</span>
         </label>
 
+        <!-- 重力补偿微调（现场应急）：URDF 末端修正后 α 未重辨识，柔顺下坠在此调大 -->
+        <div class="trim-row">
+          <label for="gravityTrim">重力补偿微调 <i>(0.5 ~ 2.0)</i></label>
+          <div class="trim-slider">
+            <input id="gravityTrim" type="range" min="0.5" max="2.0" step="0.05" value="1" />
+            <b id="gravityTrimVal">1.00</b>
+          </div>
+          <p class="trim-hint">柔顺模式**下坠 → 调大**、**上飘 → 调小**；每次 0.05 慢调并拖动验证。
+            这是现场应急手段，根治请重跑 <code>sign_identify --record/--solve</code> 重新辨识。</p>
+        </div>
+
         <div class="alert-head">
           <h4>告警 / 错误</h4>
           <button id="btnClearAlerts" class="btn btn-mini" type="button">清空</button>
@@ -157,7 +174,7 @@
         </div>
         <div class="slider">
           <label>位置设定 <span class="val" id="gripSliderLabel">0.000</span></label>
-          <input id="gripSlider" type="range" min="0" max="1.7" step="0.005" value="0" />
+          <input id="gripSlider" type="range" min="0" max="1.71" step="0.005" value="0" />
         </div>
         <p class="hint">ID6 与 ID1–ID5 由**同一次「使能」一起上电**、走同一个控制环；手柄 L2/R2 控制开合。
           滑块松手（change）后才发送位置指令，避免拖动过程中高频下发。</p>
@@ -274,18 +291,22 @@
           <div class="stat"><span>时长</span><b id="teachDur">0.0</b><i>s</i></div>
           <div class="stat"><span>备注</span><b id="teachNotes" class="small">-</b></div>
         </div>
+        <label class="switch-row">
+          <input id="chkTeachEnabled" type="checkbox" />
+          <span>启用示教录制（不勾选时录制的按钮全部禁用）</span>
+        </label>
         <div class="btn-row">
-          <button id="btnRecStart" class="btn btn-success" type="button">开始记录</button>
-          <button id="btnRecPause" class="btn" type="button">暂停</button>
+          <button id="btnRecStart" class="btn btn-success" type="button" disabled>开始记录</button>
+          <button id="btnRecPause" class="btn" type="button" disabled>暂停</button>
         </div>
         <div class="btn-row">
-          <button id="btnRecResume" class="btn" type="button">继续</button>
-          <button id="btnRecStop" class="btn btn-danger" type="button">停止并保存</button>
+          <button id="btnRecResume" class="btn" type="button" disabled>继续</button>
+          <button id="btnRecStop" class="btn btn-danger" type="button" disabled>停止并保存</button>
         </div>
         <label>标记说明
           <div class="inline">
             <input id="markLabel" type="text" placeholder="如：拿起" />
-            <button id="btnMark" class="btn btn-mini" type="button">打标记</button>
+            <button id="btnMark" class="btn btn-mini" type="button" disabled>打标记</button>
           </div>
         </label>
 
@@ -327,26 +348,33 @@
         <div class="stat-grid">
           <div class="stat"><span>当前模式</span><b id="gpMode">关节（正运动学）</b></div>
         </div>
+        <div class="btn-row">
+          <!-- 定点旋转（RCM）：与笛卡尔互斥（服务端进一个自动退另一个）；
+               高亮态 = 服务端快照 rcm_mode（点击只发请求，回显以快照为准） -->
+          <button id="btnRcmToggle" class="btn" type="button">定点旋转（RCM）：关</button>
+        </div>
         <!-- 夹爪（ID6）状态：手柄用 L2/R2 控制开合，所以要能看到它现在在哪、目标在哪 -->
         <div class="stat-grid">
           <div class="stat"><span>夹爪 ID6 实测 / 目标</span><b id="gpGrip">-- / --</b></div>
         </div>
         <div class="gp-mapping">
-          <div class="gp-row"><b>左Y</b> ID1 底座回转</div>
-          <div class="gp-row"><b>左X</b> ID2 大臂</div>
+          <div class="gp-row"><b>左X</b> ID1 底座回转</div>
+          <div class="gp-row"><b>左Y</b> ID2 大臂</div>
           <div class="gp-row"><b>右Y</b> ID3 小臂</div>
           <div class="gp-row"><b>右X</b> ID4 腕部回转</div>
           <div class="gp-row"><b>R1/L1</b> ID5 腕部俯仰</div>
           <div class="gp-row"><b>L2</b> 夹爪张开（ID6）</div>
           <div class="gp-row"><b>R2</b> 夹爪闭合（ID6）</div>
-          <div class="gp-row"><b>×</b> 切换速度档</div>
-          <div class="gp-row"><b>○</b> 回零位</div>
+          <div class="gp-row"><b>△</b> 切换速度档</div>
+          <div class="gp-row"><b>○</b> 回零位（保持使能）</div>
+          <div class="gp-row"><b>×</b> 所有电机先回零再失能（带确认）</div>
           <div class="gp-row"><b>□</b> 切换 关节/笛卡尔</div>
           <div class="gp-row"><b>笛卡尔模式</b> 左Y 径向伸缩 / 左X 绕基座回转 / 右Y 升降 / 右X 工具自转 / 方向键 ←→ 俯仰</div>
+          <div class="gp-row"><b>RCM 模式</b> 右X 工具自转 roll / 右Y 工具俯仰 pitch（末端姿态绕进入时刻的夹爪尖端旋转，该点在空间中不动）</div>
           <div class="gp-row"><b>Options</b> 松开所有点动</div>
           <div class="gp-row"><b>Share</b> 急停</div>
         </div>
-        <p class="hint">□ 可在「关节（正运动学）」（默认）与「笛卡尔（逆运动学）」间切换；笛卡尔模式需已使能、非柔顺，且「重力映射 JSON」为已辨识的 sign_mapping.json，否则会被后端拒绝并保持关节模式。</p>
+        <p class="hint">□ 可在「关节（正运动学）」（默认）与「笛卡尔（逆运动学）」间切换；笛卡尔模式需已使能、非柔顺，且「重力映射 JSON」为已辨识的 sign_mapping.json，否则会被后端拒绝并保持关节模式。「定点旋转（RCM）」与笛卡尔互斥：进入后右摇杆 = 姿态绕固定点旋转（角速度上限 1.0 rad/s），再点一次退出。</p>
         <div id="gpDebug" class="gp-debug hidden">
           <div class="gp-debug-line"><span>轴</span><b id="gpAxes">-</b></div>
           <div class="gp-debug-line"><span>按键</span><b id="gpButtons">-</b></div>
@@ -367,6 +395,19 @@
     </div>
     <div id="debugLog" class="debug-log"></div>
   </details>
+
+  <!-- 温度报警弹窗：**覆盖在屏幕正中心的红色卡片** —— 整层 `pointer-events: none`
+       （见 style.css 说明，保证不会挡住任何点击）；显示 5s 后自动消失、两次最短间隔 20s，
+       报警本身由上方横幅持续显示。 -->
+  <div id="tempModal" class="temp-modal" hidden>
+    <div class="temp-modal-box" role="alertdialog" aria-labelledby="tempModalTitle">
+      <div class="temp-modal-head">
+        <span class="temp-modal-icon">🌡</span>
+        <b id="tempModalTitle">电机温度报警</b>
+      </div>
+      <div id="tempModalBody" class="temp-modal-body"></div>
+    </div>
+  </div>
 
   <script src="/static/app.js"></script>
 </body>

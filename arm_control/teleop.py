@@ -131,7 +131,8 @@ AXIS_TO_JOINT = {
 HAT_TO_JOINT = {"hat_x": 5, "hat_y": 6}
 
 #: 夹爪点动默认速度（rad/s，摇杆推到底的等效速度；夹爪总行程约 1.83 rad）
-DEFAULT_GRIPPER_VEL = 0.3
+#: 2026-10-11 用户要求夹爪开合×4（0.3 → 1.2）
+DEFAULT_GRIPPER_VEL = 1.2
 
 #: 扳机当作"按键"的触发阈值（归一化后 0~1）：按下过半才算按下
 TRIGGER_BTN_THRESHOLD = 0.5

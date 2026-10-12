@@ -27,8 +27,9 @@
 
 注意：
   * home 姿态默认 = URDF q=0（`--home` 可改，5 个 URDF 坐标）；
-  * 方向符号取 `gravity.DEFAULT_JOINT_SIGNS`（当前占位全 +1，
-    `pose_check` 核对后更新；符号约定：q_urdf = sign × pos_motor）。
+  * 换算约定见 `motor_targets()`：``q_urdf = sign × (m − m0)``
+    ⇒ ``m = m0 + sign × q_urdf``。**零位偏移 `m0` 不能漏** ——
+    只做 ``sign × q`` 会让 ID2 整整偏 1.49 rad（见 `motor_targets` 的说明）。
 """
 
 from __future__ import annotations
@@ -42,7 +43,11 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from arm_control.arm import Arm
-    from arm_control.gravity import DEFAULT_JOINT_MAP, DEFAULT_JOINT_SIGNS
+    from arm_control.gravity import (
+        DEFAULT_JOINT_MAP,
+        DEFAULT_JOINT_SIGNS,
+        load_mapping,
+    )
     from arm_control.protocol import (
         ParamIndex,
         arm_params_map,
@@ -52,7 +57,7 @@ if __package__ in (None, ""):
     from arm_control.transport import ATTransport, find_at_port
 else:
     from .arm import Arm
-    from .gravity import DEFAULT_JOINT_MAP, DEFAULT_JOINT_SIGNS
+    from .gravity import DEFAULT_JOINT_MAP, DEFAULT_JOINT_SIGNS, load_mapping
     from .protocol import (
         ParamIndex,
         arm_params_map,
@@ -62,20 +67,65 @@ else:
     from .transport import ATTransport, find_at_port
 
 
+#: 本机默认的 `sign/m0` 辨识结果（`sign_identify --solve --out` 的产物）。
+#: `motor_targets()` 不给 `m0` 时从这里读 —— 它是「真零位在哪」的唯一来源。
+DEFAULT_MAPPING = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "sign_mapping.json")
+
+
 # ---------------------------------------------------------------------------
 # 目标换算与门禁（纯函数，自检覆盖）
 # ---------------------------------------------------------------------------
-def motor_targets(home_q, joint_signs=None):
+def load_m0(path=None):
     """
-    URDF home 坐标 → 电机目标角。
+    读 `sign_mapping.json` 里的 `m0`（电机 ID → 零位偏移，int 键）。
 
-    约定（与 gravity 的力矩符号一致）：q_urdf = sign × pos_motor
-    ⇒ pos_motor = sign × q_urdf（sign = ±1，自逆）。
+    读不到（文件缺失 / 没辨识过 / 没有 m0 字段）直接抛 `ValueError` ——
+    这是 **fail-closed**：没有 `m0` 就不知道真零位在哪，宁可拒绝回零，
+    也不能像旧实现那样默认 `m = 0`（本机 ID2 会整整偏 1.49 rad，
+    正好把目标送到上机械限位上）。
+    """
+    p = path or DEFAULT_MAPPING
+    try:
+        mp = load_mapping(p)
+    except Exception as exc:  # noqa: BLE001 —— 统一收敛成「没有 m0」这一种语义
+        raise ValueError(
+            "读不到零位偏移 m0（{}：{}）。回零目标必须按 m = m0 + sign×q 算，"
+            "请先跑 sign_identify --solve --out".format(p, exc))
+    m0 = mp.get("m0") or {}
+    if not m0:
+        raise ValueError("{} 里没有 m0 字段，无法确定真零位".format(p))
+    return {int(k): float(v) for k, v in m0.items()}
+
+
+def motor_targets(home_q, joint_signs=None, m0=None):
+    """
+    URDF home 坐标 → 电机目标角（**电机连续读数**口径）。
+
+    约定（与 `gravity` 的力矩符号一致，见信息汇总 §11.4）：
+        q_urdf = sign × (m − m0)   ⇒   m = m0 + sign × q_urdf
+
+    ⚠️ 只做 ``sign × q`` 而**漏掉 `m0`** 是本项目已踩过的坑（2026-09-23 §B5）：
+       本机 ID2 的 m0 = −1.4924，按 `m = 0` 回零整整偏 1.49 rad，正好顶到上机械限位。
+       `arm_control/lerobot` 侧已用正确式并有自检锁死，这里补齐同一条。
+
+    Args:
+        home_q:       {电机ID: URDF 关节角 q}
+        joint_signs:  方向符号，缺省 `gravity.DEFAULT_JOINT_SIGNS`
+        m0:           {电机ID: 零位偏移}；**缺省从 `DEFAULT_MAPPING` 读**，
+                      读不到抛 `ValueError`（不猜零位）
+
+    Returns:
+        {电机ID: 电机目标读数 m}
     """
     signs = joint_signs or DEFAULT_JOINT_SIGNS
+    zeros = load_m0() if m0 is None else {int(k): float(v) for k, v in m0.items()}
     out = {}
     for mid, q in home_q.items():
-        out[int(mid)] = float(signs.get(int(mid), 1.0)) * float(q)
+        mid = int(mid)
+        if mid not in zeros:
+            raise ValueError("ID{} 缺零位偏移 m0，无法换算回零目标".format(mid))
+        out[mid] = zeros[mid] + float(signs.get(mid, 1.0)) * float(q)
     return out
 
 
@@ -453,11 +503,25 @@ def selftest():
     print("=" * 64)
 
     # ---- 纯函数 ----
-    tg = motor_targets({1: 0.1, 2: -0.2, 3: 0.0, 4: 0.3, 5: -0.4})
-    check("sign=+1 时电机目标 = URDF 目标",
+    tg = motor_targets({1: 0.1, 2: -0.2, 3: 0.0, 4: 0.3, 5: -0.4},
+                       m0={m: 0.0 for m in (1, 2, 3, 4, 5)})
+    check("m0=0、sign=+1 时电机目标 = URDF 目标",
           abs(tg[1] - 0.1) < 1e-9 and abs(tg[2] + 0.2) < 1e-9)
-    tg2 = motor_targets({1: 0.1}, joint_signs={1: -1.0})
+    tg2 = motor_targets({1: 0.1}, joint_signs={1: -1.0}, m0={1: 0.0})
     check("sign=-1 时电机目标取反", abs(tg2[1] + 0.1) < 1e-9)
+
+    # ⚠️ 回归锁：q=0 必须落到 m0，**不是** 0。旧实现漏了 m0，本机 ID2 会偏 1.49 rad。
+    m0_real = load_m0()
+    tg3 = motor_targets({m: 0.0 for m in m0_real}, m0=m0_real)
+    check("q=0 ⇒ 电机目标 = m0（ID2 = −1.4924，不是 0）",
+          abs(tg3[2] + 1.4924353071795806) < 1e-6
+          and abs(tg3[1] - 2.75558) < 1e-6, str({k: round(v, 4) for k, v in tg3.items()}))
+    for bad, tag in (({}, "空 m0"), ({1: 0.0}, "缺 ID2~ID5")):
+        try:
+            motor_targets({1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}, m0=bad)
+            check("{} 时拒绝换算（fail-closed）".format(tag), False)
+        except ValueError:
+            check("{} 时拒绝换算（fail-closed）".format(tag), True)
 
     check("表内目标无问题", check_problems({1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}) == [])
     probs = check_problems({1: 99.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0})

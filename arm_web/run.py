@@ -29,7 +29,9 @@ def selftest() -> int:
     from arm_web.app import (
         ARM_IDS,
         DEFAULT_WINDOW,
+        GRIP_HOLD_KP,
         GRIPPER_ID,
+        TRAJ_DIR,
         ArmWebManager,
         _r,
         _replay_gains,
@@ -167,8 +169,8 @@ def selftest() -> int:
           abs(m5.pos_min - 5.1) < 1e-9 and abs(m5.pos_max - 8.1) < 1e-9,
           (m5.pos_min, m5.pos_max))
     m6 = [l for l in mlim if l.mid == 6][0]
-    check("夹爪 ID6 全行程 0~1.7（张开=下限 / 闭合=上限）",
-          abs(m6.pos_min - 0.0) < 1e-9 and abs(m6.pos_max - 1.7) < 1e-9,
+    check("夹爪 ID6 全行程 0~1.71（张开=下限 / 闭合=上限）",
+          abs(m6.pos_min - 0.0) < 1e-9 and abs(m6.pos_max - 1.71) < 1e-9,
           (m6.pos_min, m6.pos_max))
 
     _lim3 = SafetyLimiter(build_measured_limits([3]))
@@ -182,13 +184,13 @@ def selftest() -> int:
     # ---------------- 1b2. 仿真下夹爪也必须用真机行程（单圈行程关节） ----------------
     # 用户反馈「夹爪电机的开合大小不对，没有到最大位置」。
     # 根因：旧版 build_limits 对**所有**关节统一用 `center ± window`，夹爪被算成
-    #       [-0.6, +0.6] —— 行程 1.2 rad（真机 1.7），还会跑到真机不可能的负值。
+    #       [-0.6, +0.6] —— 行程 1.2 rad（真机 1.71），还会跑到真机不可能的负值。
     #       `gripper("open"/"close")` 取的是 pos_min/pos_max，所以张不到最大。
     #       夹爪读数是**单圈物理行程**（不跨圈、无零位偏移），仿真没理由用别的值。
     _slim = build_limits({m: 0.0 for m in ARM_IDS + [GRIPPER_ID]}, 0.6)
     _s6 = [l for l in _slim if l.mid == GRIPPER_ID][0]
-    check("仿真夹爪行程 = 真机 0~1.7（不再是 ±0.6）",
-          abs(_s6.pos_min) < 1e-9 and abs(_s6.pos_max - 1.7) < 1e-9
+    check("仿真夹爪行程 = 真机 0~1.71（不再是 ±0.6）",
+          abs(_s6.pos_min) < 1e-9 and abs(_s6.pos_max - 1.71) < 1e-9
           and not _s6.relative_window and not _s6.multi_turn,
           (_s6.pos_min, _s6.pos_max, _s6.relative_window, _s6.multi_turn))
     _s1 = [l for l in _slim if l.mid == 1][0]
@@ -227,15 +229,15 @@ def selftest() -> int:
           _mvC == {} and _faC == {} and _limC.limit_of(5).pos_min == 5.1,
           (_mvC, _faC, _limC.limit_of(5)))
 
-    # 夹爪是**单圈行程**（0~1.7），读数不存在「换了个圈数」这回事。若照搬 2π 平移
-    # 会得到 [6.28, 7.98] 这种荒谬窗口；平移放不下时又退化成「以实测为中心」的窗口
+    # 夹爪是**单圈行程**（0~1.71），读数不存在「换了个圈数」这回事。若照搬 2π 平移
+    # 会得到 [6.28, 7.99] 这种荒谬窗口；平移放不下时又退化成「以实测为中心」的窗口
     # → `gripper("open"/"close")` 的目标（取 pos_min/pos_max）全错。
-    _limD = SafetyLimiter([JointLimit(6, "夹爪", 0.0, 1.7, relative_window=False,
+    _limD = SafetyLimiter([JointLimit(6, "夹爪", 0.0, 1.71, relative_window=False,
                                       multi_turn=False)])
     _mvD, _faD = _limD.rebase_absolute({6: -0.30})
-    check("单圈行程关节（夹爪）不做 2π 平移、窗口保持 0~1.7",
+    check("单圈行程关节（夹爪）不做 2π 平移、窗口保持 0~1.71",
           _mvD == {} and 6 in _faD and not _limD.limit_of(6).relative_window
-          and _limD.limit_of(6).pos_min == 0.0 and _limD.limit_of(6).pos_max == 1.7,
+          and _limD.limit_of(6).pos_min == 0.0 and _limD.limit_of(6).pos_max == 1.71,
           (_mvD, _faD, _limD.limit_of(6)))
 
     # ---------------- 2. 仿真臂：限幅 + 限速 ----------------
@@ -416,6 +418,146 @@ def selftest() -> int:
         await mgr.gripper("open")
         out["grip_selfheal"] = mgr.arm.get_target(GRIPPER_ID)
 
+        # ---------------- 重力补偿微调（set_gravity_ratio 滑条） ----------------
+        # 2026-10-13：URDF 末端修正后 α 未重辨识，柔顺下坠的现场手段 =
+        # 运行时改 GravityCompensator.ratio。断言：合法值生效且快照回显、
+        # 边界值 0.3/2.5 放行、非法值（越界/NaN/非数字）被拒且不改当前值。
+        import arm_web.app as _aw
+
+        await mgr.handle_message({"type": "set_gravity_ratio", "ratio": 1.25})
+        out["trim_ok"] = (mgr.gravity is not None
+                          and abs(mgr.gravity.ratio - 1.25) < 1e-9
+                          and mgr.snapshot()["gravity_ratio"] == 1.25)
+        await mgr.handle_message({"type": "set_gravity_ratio", "ratio": 0.3})
+        out["trim_low_ok"] = abs(mgr.gravity.ratio - 0.3) < 1e-9
+        await mgr.handle_message({"type": "set_gravity_ratio", "ratio": 2.5})
+        out["trim_high_ok"] = abs(mgr.gravity.ratio - 2.5) < 1e-9
+        _keep_ratio = mgr.gravity.ratio
+        for _bad in (0.1, 3.0, "nan", "abc", None, float("nan")):
+            await mgr.handle_message({"type": "set_gravity_ratio", "ratio": _bad})
+        out["trim_rejected"] = abs(mgr.gravity.ratio - _keep_ratio) < 1e-9
+        await mgr.handle_message({"type": "set_gravity_ratio", "ratio": 1.0})
+
+        # ---------------- 夹爪闭合抓取检测（grasp_result 事件） ----------------
+        # 三种判定 + 张开不检测 + _grab_stop 中止。用脚本化 ID6 反馈伪造时间线，
+        # 常数临时缩小让用例跑得快（< 3s）。
+        _gk = (_aw.GRASP_DETECT_TIMEOUT, _aw.GRASP_STABLE_WINDOW, _aw.GRASP_POLL_DT)
+        _aw.GRASP_DETECT_TIMEOUT = 1.2
+        _aw.GRASP_STABLE_WINDOW = 0.12
+        _aw.GRASP_POLL_DT = 0.01
+        # 卫生处理：上面 grip_close 用例遗留的监控协程还挂着（真臂反馈），先取消，
+        # 否则它的 grasp_result 会混进本块的事件序列；_grab_stop 里的旧置位一并清掉
+        #（模拟「正常操作到这一步」的状态）。
+        if mgr._grasp_task is not None and not mgr._grasp_task.done():
+            mgr._grasp_task.cancel()
+            try:
+                await mgr._grasp_task
+            except asyncio.CancelledError:
+                pass
+        mgr._grasp_task = None
+        mgr._grab_stop.clear()
+        _gev = []
+        _orig_gbc = mgr.broadcast
+
+        async def _cap_grasp(msg, _g=_gev, _o=_orig_gbc):
+            if isinstance(msg, dict) and msg.get("type") == "grasp_result":
+                _g.append(msg)
+            await _o(msg)
+
+        _orig_gf = mgr.arm.get_feedback
+
+        class _ScriptedGrip:
+            """按时间线伪造 ID6 反馈（位置 rad / 扭矩 N·m），其余关节透传真臂。"""
+
+            def __init__(self, segments):
+                self.t0 = None
+                self.segments = segments   # [(until_s, pos(值或 t 的函数), torque)]
+
+            def __call__(self, mid=None):
+                if self.t0 is None:
+                    self.t0 = time.time()
+                t = time.time() - self.t0
+                pos = tq = None
+                for until, p, q in self.segments:
+                    if t < until:
+                        pos = p(t) if callable(p) else p
+                        tq = q
+                        break
+                grip = {"position_rad": pos, "torque_nm": tq}
+                if mid is None:
+                    base = dict(_orig_gf())
+                    base[GRIPPER_ID] = grip
+                    return base
+                if int(mid) == GRIPPER_ID:
+                    return grip
+                return _orig_gf(mid)
+
+        mgr.broadcast = _cap_grasp
+        try:
+            # A) 夹到物体：0.15s 内 0.3→1.30 后停住、扭矩 2.5 → 稳定在 1.30 < 1.55
+            fa = _ScriptedGrip([(0.15, lambda t: 0.3 + (1.0 / 0.15) * t, 0.05),
+                                (1e9, 1.30, 2.5)])
+            mgr.arm.get_feedback = fa
+            await mgr.gripper("close")
+            await asyncio.sleep(0.55)
+            out["grasp_a"] = bool(_gev) and _gev[-1].get("grasped") is True \
+                and str(_gev[-1].get("text", "")).startswith("已夹到物体：切换保持力模式") \
+                and _gev[-1].get("hold") is True
+            out["grasp_a_pos"] = _gev[-1].get("pos") if _gev else None
+            # 抓住 = 电机持续堵转：判定夹到后必须把 ID6 切到保持增益（kp 减半），
+            # 否则满 kp 保持十几秒就能把电机顶到过温断电（真机实测 64℃）。
+            out["grasp_a_hold_gains"] = mgr.arm._gains.get(GRIPPER_ID)
+
+            # B) 空合爪：0.25s 内 0.3→1.71（扭矩 0.05）→ 到达全闭合 grasped=False
+            fbx = _ScriptedGrip([(0.25, lambda t: 0.3 + (1.41 / 0.25) * t, 0.05),
+                                 (1e9, 1.71, 0.05)])
+            mgr.arm.get_feedback = fbx
+            await mgr.gripper("close")
+            await asyncio.sleep(0.55)
+            out["grasp_b"] = len(_gev) >= 2 and _gev[-1].get("grasped") is False
+
+            # C) 读不到反馈 → grasped=None（未知）
+            fc = _ScriptedGrip([(1e9, None, None)])
+            mgr.arm.get_feedback = fc
+            _n_c = len(_gev)
+            await mgr.gripper("close")
+            await asyncio.sleep(_aw.GRASP_DETECT_TIMEOUT + 0.15)
+            out["grasp_c"] = (len(_gev) == _n_c + 1
+                              and _gev[-1].get("grasped") is None)
+
+            # D) 张开动作不做检测（不产生事件）；且张开必须把**保持增益**（夹到
+            #    物体后的堵转保持模式）恢复成满 kp —— 否则下一次合爪夹不住物体。
+            mgr.arm.get_feedback = fa
+            mgr.arm.set_gains(GRIPPER_ID, GRIP_HOLD_KP, GRIP_KD)  # 模拟夹到后的保持态
+            _n_d = len(_gev)
+            await mgr.gripper("open")
+            await asyncio.sleep(0.15)
+            out["grasp_open_no_detect"] = (len(_gev) == _n_d)
+            out["grasp_open_gains"] = mgr.arm._gains.get(GRIPPER_ID)
+
+            # E) 监控期间 _grab_stop **新置位**（急停/失能/切柔顺）→ 静默退出不播报。
+            #    ⚠️ 该标志是「一次性中止」语义，监控只认开始之后的新置位（上升沿）：
+            #    旧置位（如之前柔顺用过的）不能让正常合爪的检测永远秒退。
+            mgr._grab_stop.clear()
+            fe = _ScriptedGrip([(1e9, 1.30, 2.5)])   # 一直停在夹住态（不判稳：未动）
+            mgr.arm.get_feedback = fe
+            _n_e = len(_gev)
+            await mgr.gripper("close")
+            await asyncio.sleep(0.05)          # 让监控先跑起来（判定要 ≥0.12s）
+            mgr._grab_stop.set()               # 中途急停
+            await asyncio.sleep(_aw.GRASP_DETECT_TIMEOUT + 0.2)
+            out["grasp_aborted"] = (len(_gev) == _n_e)
+            mgr._grab_stop.clear()
+        finally:
+            mgr.arm.get_feedback = _orig_gf
+            mgr.broadcast = _orig_gbc
+            _aw.GRASP_DETECT_TIMEOUT, _aw.GRASP_STABLE_WINDOW, _aw.GRASP_POLL_DT = _gk
+            if mgr._grasp_task is not None and not mgr._grasp_task.done():
+                try:
+                    await asyncio.wait_for(mgr._grasp_task, timeout=2.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass
+
         # ---------------- 示教：「开始记录」必须真的能开起来 ----------------
         # 真机反馈「示教状态始终在 idle，没有开启的按钮」。根因：`record_action()`
         # 先判 `self.teacher is None` 就 return，而**第一次**点「开始记录」时 teacher
@@ -463,6 +605,110 @@ def selftest() -> int:
         await mgr.replay("__not_exist__.json")
         out["bad_replay_ok"] = True
 
+        # 回放：柔顺模式下必须**自动退出柔顺**再回放。
+        # 真机 2026-09-28 同类问题（柔顺挡住切笛卡尔）的第 4 个入口：柔顺 kp=0 时
+        # 回放是「目标在变、臂不动」的静默假动作。造一个最小合法轨迹走通读取路径。
+        if mgr.gravity is not None and mgr.gravity.available:
+            _tp = TRAJ_DIR / "__selftest_replay__.json"
+            TRAJ_DIR.mkdir(parents=True, exist_ok=True)
+            _q0 = []
+            for _mid in ARM_IDS:
+                _v = mgr.arm.get_target(_mid)
+                _q0.append(float(_v) if _v is not None else 0.0)
+            _tp.write_text(json.dumps({
+                "version": 1, "created": "selftest", "notes": "selftest",
+                "ids": list(ARM_IDS),
+                "samples": [{"t": 0.0, "q": _q0}, {"t": 0.05, "q": _q0}],
+            }, ensure_ascii=False), encoding="utf-8")
+            try:
+                await mgr.set_compliant(True)
+                out["rp_compliant_on"] = mgr._compliant
+                await mgr.replay("__selftest_replay__.json")
+                out["rp_compliant_off"] = (not mgr._compliant)
+                await mgr.stop_replay()
+            finally:
+                try:
+                    _tp.unlink()
+                except OSError:
+                    pass
+                if mgr._compliant:
+                    await mgr.set_compliant(False)
+            out["rp_missing_file_gone"] = (not _tp.exists())
+
+        # ---------------- 电机温度报警（>60℃ 弹窗，含 60/55 滞后带） ----------------
+        # 利用 SimArm 的真实焦耳热模型：直接把 `_temp` 抬到目标温度，控制环下一拍
+        # 就会把它发布进 feedback（这是 sim 与真机同源的读取路径）。
+        if mgr.arm is not None and mgr.enabled and hasattr(mgr.arm, "_temp"):
+            _evs = []
+            _orig_bc = mgr.broadcast
+
+            async def _cap(msg, _evs=_evs, _orig=_orig_bc):
+                if isinstance(msg, dict) and msg.get("type") == "temp_alarm":
+                    _evs.append(msg)
+                await _orig(msg)
+
+            async def _heat(temp_c):
+                mgr.arm._temp[2] = temp_c
+                await asyncio.sleep(0.05)      # 等控制环把新温度发布进 feedback
+                mgr._temp_check_t = 0.0        # 绕开 1s 巡检周期
+                await mgr._check_temp_alarm(time.time())
+
+            mgr.broadcast = _cap
+            try:
+                await _heat(65.0)
+                out["ta_alarm"] = bool(_evs and _evs[0].get("level") == "alarm"
+                                       and 2 in (_evs[0].get("ids") or []))
+                out["ta_alarm_n1"] = len(_evs)
+                # 温度不变 → 不重复推（防刷屏：报警条数正比于事件而不是巡检次数）
+                await _heat(65.0)
+                out["ta_no_repeat"] = (len(_evs) == 1)
+                # 57℃：低于报警线但在解除线之上 → 仍留在报警态（滞后带），也不再推
+                await _heat(57.0)
+                out["ta_hysteresis"] = (2 in mgr._temp_alarm_ids) and (len(_evs) == 1)
+                # 50℃：低于解除线 → 移出报警态
+                await _heat(50.0)
+                out["ta_cleared"] = (2 not in mgr._temp_alarm_ids)
+                # 再热起来 → 必须重新推一条（不能因为「报过」就永久沉默）
+                await _heat(65.0)
+                out["ta_rearm"] = (len(_evs) == 2)
+            finally:
+                mgr.broadcast = _orig_bc
+                mgr.arm._temp[2] = 30.0
+                mgr._temp_alarm_ids = set()
+
+        # ---------------- 手柄 ×：「所有电机先回零再失能」 ----------------
+        # 用户要求：×（原为切速度档）改为「所有电机先回零再失能」。
+        # 断言三点：关节被写回起始位姿 / 最终**失能** / 未使能时是空操作（不误动作）。
+        import arm_web.app as _app
+        _old_to, _old_tol = _app.HOME_DISABLE_TIMEOUT, _app.HOME_DISABLE_TOL
+        _app.HOME_DISABLE_TIMEOUT, _app.HOME_DISABLE_TOL = 0.5, 0.06
+        # ⚠️ 失能会清掉 sim 的目标表，所以断言必须在**失能前**取目标快照 ——
+        #    直接包一层 `disable` 记录「失能那一刻各关节的目标」，
+        #    这正是本功能的核心时序语义：先回位、后断力。
+        _snap = {}
+        _real_disable = mgr.disable
+
+        async def _rec_disable():
+            _snap["t1"] = mgr.arm.get_target(1)
+            _snap["t6"] = mgr.arm.get_target(GRIPPER_ID)
+            await _real_disable()
+
+        mgr.disable = _rec_disable
+        try:
+            mgr.arm.set_target(1, mgr._home[1] + 0.3)       # 先从回位目标挪开
+            mgr.arm.set_target(GRIPPER_ID, mgr._home[GRIPPER_ID] + 0.4)
+            await mgr.home_disable()
+        finally:
+            mgr.disable = _real_disable
+            _app.HOME_DISABLE_TIMEOUT, _app.HOME_DISABLE_TOL = _old_to, _old_tol
+        out["hd_targets_home"] = (
+            _snap.get("t1") is not None and _snap.get("t6") is not None
+            and abs(_snap["t1"] - mgr._home[1]) < 1e-9
+            and abs(_snap["t6"] - mgr._home[GRIPPER_ID]) < 1e-9)
+        out["hd_disabled"] = not mgr.enabled
+        await mgr.home_disable()                            # 已失能 → 应是空操作
+        out["hd_noop_disabled"] = not mgr.enabled
+
         await mgr.estop()
         out["estop_disabled"] = not mgr.enabled
 
@@ -484,6 +730,22 @@ def selftest() -> int:
     check("起始位姿已记录 6 个关节", res["home_recorded"])
     check("点动叠加增量", abs(res["jog_target"] - 0.05) < 1e-9, res["jog_target"])
     check("回位目标归零", abs(res["home_target"]) < 1e-9, res["home_target"])
+    check("手柄 ×「先回零再失能」：全部关节（含夹爪）目标被写回起始位姿",
+          res["hd_targets_home"])
+    check("手柄 ×「先回零再失能」：到位后确实失能", res["hd_disabled"])
+    check("手柄 ×「先回零再失能」：未使能时是空操作（不误动作）",
+          res["hd_noop_disabled"])
+    if res.get("ta_alarm_n1") is not None:
+        check("温度报警：>60℃ 推出一条 temp_alarm 事件（前端据此弹窗）",
+              res["ta_alarm"])
+        check("温度报警：温度不变时不重复推（日志条数正比于事件而非巡检次数）",
+              res["ta_no_repeat"])
+        check("温度报警：57℃（报警线与解除线之间）仍留在报警态（滞后带）",
+              res["ta_hysteresis"])
+        check("温度报警：降到 50℃（<解除线）后移出报警态", res["ta_cleared"])
+        check("温度报警：再次过热会重新推（不因『报过』永久沉默）", res["ta_rearm"])
+    else:
+        check("温度报警（无 sim 温度模型，跳过）", True)
     check("越界目标被限幅截住", res["pos2"] is not None and res["pos2"] <= 0.6 + 1e-6,
           res["pos2"])
     check("无重力补偿时拒绝柔顺模式", res["compliant_rejected"])
@@ -492,14 +754,14 @@ def selftest() -> int:
     check("退出柔顺无扰动：增量基准已对齐实测位置（修复「关柔顺瞬间力矩打满」）",
           res["bumpless_err"] < 1e-6, res["bumpless_err"])
     check("活动窗口重建 ±0.3", abs(res["win_span"] - 0.6) < 1e-6, res["win_span"])
-    check("收窄活动窗口不碰夹爪行程（仍是 1.7，修复「张不到最大位置」）",
-          abs(res["grip_span_after_window"] - 1.7) < 1e-9,
+    check("收窄活动窗口不碰夹爪行程（仍是 1.71，修复「张不到最大位置」）",
+          abs(res["grip_span_after_window"] - 1.71) < 1e-9,
           res["grip_span_after_window"])
     check("夹爪 open → 下限 0.0（真机行程；旧版被 ±0.6 拖到 −0.6，张不到最大）",
           res["grip_open"] is not None and abs(res["grip_open"] - 0.0) < 1e-9,
           res["grip_open"])
-    check("夹爪 close → 上限 1.7（真机全行程）",
-          res["grip_close"] is not None and abs(res["grip_close"] - 1.7) < 1e-9,
+    check("夹爪 close → 上限 1.71（真机全行程）",
+          res["grip_close"] is not None and abs(res["grip_close"] - 1.71) < 1e-9,
           res["grip_close"])
     check("夹爪 ID6 与臂关节在同一次使能中（目标含 6）",
           res["enable_ids"] == [1, 2, 3, 4, 5, 6], res["enable_ids"])
@@ -511,6 +773,23 @@ def selftest() -> int:
     check("夹爪快照字段与关节同源（温度/故障/限位）", res["grip_snap_keys"])
     check("夹爪目标缺失时自愈（不静默忽略）",
           res["grip_selfheal"] is not None, res["grip_selfheal"])
+    check("重力微调：set_gravity_ratio 生效且快照回显 gravity_ratio", res["trim_ok"])
+    check("重力微调：边界值 0.3 / 2.5 放行", res["trim_low_ok"] and res["trim_high_ok"],
+          (res["trim_low_ok"], res["trim_high_ok"]))
+    check("重力微调：非法值（越界/NaN/非数字/None）被拒且不改当前值",
+          res["trim_rejected"])
+    check("抓取检测：闭合夹住物体 → grasped=true（稳定在 <1.55 rad）",
+          res["grasp_a"], res["grasp_a_pos"])
+    check("抓取检测：夹到物体后 ID6 切保持增益（kp 8.0→4.0，抑制堵转发热）",
+          res["grasp_a_hold_gains"] == (GRIP_HOLD_KP, GRIP_KD),
+          res["grasp_a_hold_gains"])
+    check("抓取检测：空合爪到达全闭合 → grasped=false", res["grasp_b"])
+    check("抓取检测：读不到反馈 → grasped=null（未知）", res["grasp_c"])
+    check("抓取检测：张开动作不检测", res["grasp_open_no_detect"])
+    check("抓取检测：open 后夹爪恢复满保持力（kp=GRIP_KP）",
+          res["grasp_open_gains"] == (GRIP_KP, GRIP_KD), res["grasp_open_gains"])
+    check("抓取检测：_grab_stop 置位时静默退出（急停/失能/切柔顺不播报）",
+          res["grasp_aborted"])
     check("示教「开始记录」能路由到 start_teaching（teacher 为 None 时也生效，修复「状态永远 idle」）",
           res["teach_start_routed"] == ["自检"], res["teach_start_routed"])
     check("示教真的进入 recording（不再是 idle）",
@@ -536,6 +815,11 @@ def selftest() -> int:
           (_replay_gains(GRIPPER_ID, 30.0, 1.0), _replay_gains(3, 30.0, 1.0)))
     check("轨迹列表返回列表", res["traj_is_list"])
     check("不存在的轨迹不抛异常", res["bad_replay_ok"])
+    if res.get("rp_compliant_on"):
+        check("回放：柔顺模式下自动退出柔顺（第 4 个「先接管位置控制」入口）",
+              res["rp_compliant_off"])
+    else:
+        check("回放：柔顺→自动退出（无重力补偿，跳过）", True)
     check("急停后失能", res["estop_disabled"])
     check("断开成功", res["disconnected"])
     check("断开后示教状态 idle", res["teaching_idle"])
@@ -1179,6 +1463,19 @@ def selftest() -> int:
         # 预热逆解器：避免切换瞬间在事件循环里加载 URDF 把对齐窗口拖长
         out["solver"] = (m._cart_get_solver() is not None)
 
+        # ②h 进门前「先回软件零位」（2026-10-11）：仿真限幅器窗口（±0.6 虚拟单位）
+        #     到不了 home_motor 的真机读数目标，会 12s 超时打断既有用例 →
+        #     这里先测**早退路径**（映射缺 home_motor ⇒ 原位进门），再把该方法
+        #     打桩为直通；真机「限速回零 → 收敛 → 进门」链路由真机验证。
+        _orig_home_before = m._cart_home_before_entry
+        out["home_skip_no_field"] = (
+            await m._cart_home_before_entry({"sign": {1: 1.0}, "m0": {1: 0.0}}) == "")
+        out["home_skip_disabled"] = True
+        if m._mapping and (m._mapping.get("home_motor")):
+            async def _noop_home(_mp):
+                return ""
+            m._cart_home_before_entry = _noop_home
+
         # ③ 切换前人为把「目标 + 增量基准」挪偏 0.3 rad，验证切换会对齐实测位置
         _fb = m.arm.get_feedback()
         for _mid in (1, 3):
@@ -1186,7 +1483,24 @@ def selftest() -> int:
             if _p is not None:
                 m.arm.set_target(_mid, _p + 0.3)
                 m.arm.limiter.commit(_mid, _p + 0.3)
-        await m.handle_message({"type": "set_cart_mode", "on": True})
+        # ②i 「进入中」标志（2026-10-11）：置位后先广播（cart_entering=True），进门
+        #     成功/失败都清除并广播最终态。手机端靠它显示「回零中…」并禁用开关，
+        #     不会把回零期间的 cart_mode=False 误读成「点了没反应」而再点一次。
+        _entering = []
+        _orig_bc = m.broadcast
+
+        async def _cap_bc(msg, _orig=_orig_bc):
+            if isinstance(msg, dict) and msg.get("type") == "state":
+                _entering.append(bool(msg.get("cart_entering")))
+            await _orig(msg)
+
+        m.broadcast = _cap_bc
+        try:
+            await m.handle_message({"type": "set_cart_mode", "on": True})
+        finally:
+            m.broadcast = _orig_bc
+        out["entering_seen"] = (len(_entering) >= 2 and True in _entering
+                                and _entering[-1] is False)
         out["cart_on"] = m.snapshot()["cart_mode"]
         out["align_on"] = _align_gap(m)
 
@@ -1208,6 +1522,105 @@ def selftest() -> int:
         out["finite"] = finite
         out["in_lim"] = in_lim
 
+        # ②g 目标必须**累积**（`target += sign×Δq`），不能每一帧都锚回实测 ——
+        #     这是 2026-09-29 23:35 真机「笛卡尔下所有按键都只向下运动」的根因：
+        #     锚回实测时位置环的误差**只有 |Δq|**（≤ `max_joint_step`=0.02 rad）⇒
+        #     kp=30 最多给 0.6 N·m，而本臂 ID2 的静态重力矩最大 7.26 N·m ⇒
+        #     位置环扶不住，臂在重力下自由下坠，方向与推哪个键无关。
+        #     判据：把反馈**冻结**（两帧的 dq 必然完全相同）——
+        #       * 累积式 → 第 2 帧目标必须再前进一份 sign×Δq；
+        #       * 「实测 + Δq」式 → 两帧目标完全相同（永远扶不住臂）。
+        _fb_frozen = m.arm.get_feedback()
+        _orig_gf = m.arm.get_feedback
+
+        def _frozen_fb(*_a, **_k):
+            return _fb_frozen
+
+        m.arm.get_feedback = _frozen_fb
+        try:
+            _tick_a = m._cart_tick(_axes, 0.05, 1.0)
+            _ta = {mid: m.arm.get_target(mid) for mid in ARM_IDS}
+            _tick_b = m._cart_tick(_axes, 0.05, 1.0)
+            _tb = {mid: m.arm.get_target(mid) for mid in ARM_IDS}
+        finally:
+            m.arm.get_feedback = _orig_gf
+        out["accum_moved"] = (bool(_tick_a.get("sent")) and bool(_tick_b.get("sent"))
+                              and any(abs(_tb[mid] - _ta[mid]) > 1e-9 for mid in ARM_IDS))
+        out["accum_eq_dq"] = all(
+            abs((_tb[mid] - _ta[mid])
+                - float(_tick_b.get("dq", {}).get(mid, 0.0)) * m._cart_sign[mid]) < 1e-6
+            for mid in ARM_IDS)
+        out["accum_released"] = bool(_tick_b.get("released_lag"))
+
+        # ②c 门禁①：`p_cur` 已在工作空间盒外时**必须拒绝下发**（否则 `clamp_workspace`
+        #     的 `p_clamped − p_cur` 会变成与摇杆无关的巨大速度 —— 真机现象正是
+        #     「逆运动学模式下摇杆不起作用，机械臂自己朝一个方向走」，见 2026-09-29 修复）。
+        _slv = m._cart_solver
+        _tgt_before = {mid: m.arm.get_target(mid) for mid in ARM_IDS}
+        _orig_fk = _slv.fk
+
+        def _fake_fk(q, *a, **k):
+            p, R = _orig_fk(q, *a, **k)
+            p = p.copy() if hasattr(p, "copy") else list(p)
+            p[0] = float(p[0]) + 10.0          # 远远出盒
+            return p, R
+
+        _slv.fk = _fake_fk
+        out["tick_ws"] = m._cart_tick(_axes, 0.05, 1.0)
+        _slv.fk = _orig_fk
+        out["ws_blocked"] = (out["tick_ws"].get("blocked") == "workspace"
+                             and not out["tick_ws"].get("ok"))
+        out["ws_nosend"] = all(m.arm.get_target(mid) == _tgt_before[mid]
+                               for mid in ARM_IDS)
+
+        # ②d 门禁②：**指令方向** σ_cmd 低于 `CART_SIGMA_STOP` 时**必须拒绝下发**
+        #     （σ≈0 时任务雅可比在该方向秩亏，逆解方向由数值噪声决定 ——
+        #     2026-09-29 失控的直接机制）。2026-10-10 起判据是定向 σ_cmd：
+        #     全方向 σ_min 低只说明「某个方向」退化（如贴轴的切向），不再单独触发。
+        _orig_step = _slv.step
+
+        def _fake_step(*a, **k):
+            dq, info = _orig_step(*a, **k)
+            info = dict(info)
+            info["sigma_min"] = 0.001          # 伪造全方向 σ（贴轴量级）
+            info["sigma_cmd"] = 0.001          # 伪造指令方向 σ（低于下限）
+            return dq, info
+
+        _slv.step = _fake_step
+        out["tick_sing"] = m._cart_tick(_axes, 0.05, 1.0)
+        _slv.step = _orig_step
+        out["sing_blocked"] = (out["tick_sing"].get("blocked") == "singular"
+                               and not out["tick_sing"].get("ok"))
+        out["sing_nosend"] = all(m.arm.get_target(mid) == _tgt_before[mid]
+                                 for mid in ARM_IDS)
+
+        # ②d-bis 反向用例：σ_min 低但**指令方向** σ_cmd 够高 ⇒ 正常放行
+        #     （2026-10-10 定向门禁的回归锁 —— 贴轴位形下推升降/径向不应被误杀）
+        def _fake_step_dir(*a, **k):
+            dq, info = _orig_step(*a, **k)
+            info = dict(info)
+            info["sigma_min"] = 0.001
+            info["sigma_cmd"] = 1.0            # 指令方向完全可行
+            return dq, info
+
+        _slv.step = _fake_step_dir
+        out["tick_sing_dir"] = m._cart_tick(_axes, 0.05, 1.0)
+        _slv.step = _orig_step
+        out["sing_dir_pass"] = (out["tick_sing_dir"].get("blocked") is None
+                                and out["tick_sing_dir"].get("ok") is True
+                                and out["tick_sing_dir"].get("sent") is True)
+
+        # ②e 模式一致性：柔顺请求必须先**正式**退出笛卡尔（有黑匣子落盘 + 广播），
+        #     不能像旧版那样只静默写 `self._cart_mode = False` —— 那样前端仍显示笛卡尔，
+        #     用户以为摇杆在控末端，后端实际已在做关节点动（2026-09-29 事故诱因之一）。
+        if m.gravity is not None and m.gravity.available:
+            _bb_before = len(m._cart_bb)
+            await m.handle_message({"type": "set_compliant", "on": True})
+            out["cm_cleared"] = (m.snapshot()["cart_mode"] is False
+                                 and m._compliant is True)
+            out["cm_dumped"] = (_bb_before > 0 and len(m._cart_bb) == 0)
+            await m.handle_message({"type": "set_compliant", "on": False})
+
         # 切回关节：同样必须对齐（无扰动切换）
         await m.handle_message({"type": "set_cart_mode", "on": False})
         out["cart_off"] = (m.snapshot()["cart_mode"] is False)
@@ -1222,6 +1635,98 @@ def selftest() -> int:
                           and abs(float(m.arm.get_target(1)) - float(_h)) < 1e-9)
         out["home_val"] = _r(m.arm.get_target(1))
 
+        # ⑤ 柔顺模式中切笛卡尔：必须**自动退出柔顺**再进，不能拒绝。
+        #    真机 2026-09-28 报「拒绝进入笛卡尔模式：柔顺模式中（kp=0，位置指令无意义）」——
+        #    用户按了 □ 没反应。与 jog / home 同一条规则：要下发位置指令就先接管位置控制。
+        if m.gravity is not None and m.gravity.available:
+            await m.handle_message({"type": "set_compliant", "on": True})
+            out["cm_compliant_on"] = m._compliant
+            # 伪造成「手拖走了 0.3 rad」，验证自动退出时也做了无扰动对齐
+            _fbc = m.arm.get_feedback()
+            for _mid in (2, 4):
+                _pc = (_fbc.get(_mid) or {}).get("position_rad")
+                if _pc is not None:
+                    m.arm.limiter.commit(_mid, float(_pc) + 0.3)
+            await m.handle_message({"type": "set_cart_mode", "on": True})
+            out["cm_cart_after_compliant"] = m.snapshot()["cart_mode"]
+            out["cm_compliant_off"] = (not m._compliant)
+            out["cm_align"] = _align_gap(m)
+            await m.handle_message({"type": "set_cart_mode", "on": False})
+
+        # ②f 进门前门禁③：σ_max（最好方向）< `CART_SIGMA_STOP` 必须**拒绝进门**
+        #     （真正整体病态的位形，所有方向都退化 —— 2026-09-29「只能朝一个固定
+        #     方向动」）。⚠️ 判据是 σ_max 不是 σ_min：贴轴软件零位 σ_min=0.011 被
+        #     退化方向拖低，但升降/外展完全可用，用 σ_min 会把「从软件零位用 IK
+        #     展开」的起步路封死（2026-10-10 死区根因）。
+        if m._cart_solver is not None:
+            _orig_manip = m._cart_solver.manipulability
+            _orig_sbest = m._cart_solver.sigma_best
+            m._cart_solver.sigma_best = lambda *a, **k: 0.001
+            await m.handle_message({"type": "set_cart_mode", "on": True})
+            out["sigma_rejected"] = (m.snapshot()["cart_mode"] is False)
+            m._cart_solver.sigma_best = _orig_sbest
+
+            # ②f-bis 贴轴位形回归锁：σ_min 低（0.011，切向退化）但 σ_max 高
+            #     ⇒ **必须放行**（从软件零位用 IK 展开的唯一起步路）
+            m._cart_solver.manipulability = lambda *a, **k: 0.011
+            await m.handle_message({"type": "set_cart_mode", "on": True})
+            out["sigma_axis_pass"] = (m.snapshot()["cart_mode"] is True)
+            await m.handle_message({"type": "set_cart_mode", "on": False})
+
+            # ②f-ter 进门工作空间闸：轻微盒外（合成小值，r_min=0.03 后贴轴
+            #     真实 excess≈0.018）放行、深出（> CART_WORKSPACE_RECOVER）拒绝
+            #     —— 与每帧门禁①同尺
+            _orig_we = m._cart_solver.workspace_excess
+            m._cart_solver.workspace_excess = (
+                lambda p, box=None, **k: 0.038)
+            await m.handle_message({"type": "set_cart_mode", "on": True})
+            out["ws_entry_axis_pass"] = (m.snapshot()["cart_mode"] is True)
+            await m.handle_message({"type": "set_cart_mode", "on": False})
+            m._cart_solver.workspace_excess = (
+                lambda p, box=None, **k: 0.10)
+            await m.handle_message({"type": "set_cart_mode", "on": True})
+            out["ws_entry_deep_rejected"] = (m.snapshot()["cart_mode"] is False)
+            m._cart_solver.workspace_excess = _orig_we
+            m._cart_solver.manipulability = _orig_manip
+
+            # ②f-quater 折叠停靠位形：软限位越界 → 进门前**单向扩窗**放行
+            #     （2026-10-10 死区回归锁：真机 ID2 超上限 0.436 / ID3 超下限 0.276
+            #     被旧门禁拒进门。扩窗只动 solver.soft、多扩一个进门容差余量）
+            if m._mapping:
+                _sign = m._mapping["sign"]
+                _m0 = m._mapping["m0"]
+                _orig_gf = m.arm.get_feedback
+                _qf = {1: 0.0, 2: 0.80, 3: -0.50, 4: 0.0, 5: 0.0}
+
+                def _folded_fb(_base=_orig_gf, _qf=_qf):
+                    fb = _base()
+                    for _mid in ARM_IDS:
+                        fb[_mid] = dict(fb[_mid] or {})
+                        fb[_mid]["position_rad"] = (_m0[_mid]
+                                                    + _sign[_mid] * _qf[_mid])
+                    return fb
+
+                m.arm.get_feedback = _folded_fb
+                _soft_before = {k: tuple(v)
+                                for k, v in m._cart_solver.soft.items()}
+                note = m._cart_widen_soft_to_pose(m._mapping)
+                m.arm.get_feedback = _orig_gf
+                out["widen_note"] = note
+                out["widen_hi2"] = m._cart_solver.soft[2][1]
+                out["widen_lo3"] = m._cart_solver.soft[3][0]
+                m._cart_solver.soft.update(_soft_before)   # 还原，避免影响后续用例
+        else:
+            out["sigma_rejected"] = None      # 逆解器不可用 → 跳过
+
+        # ①b 使能失败必须**中止**：伪造一个「没进入使能态」的电机，enable 必须撤销使能
+        await m.disable()
+        _orig_eh = m._enable_health
+        m._enable_health = lambda ids: ["ID3 故障位 [1]"]
+        await m.enable(30.0, 1.0, DEFAULT_WINDOW)
+        out["enable_abort"] = (not m.snapshot()["enabled"])
+        m._enable_health = _orig_eh
+        await m.enable(30.0, 1.0, DEFAULT_WINDOW)     # 复原，供后续门禁用例使用
+
         # 未使能时必须拒绝进笛卡尔（门禁的另一条）
         m.arm.disable()
         await m.handle_message({"type": "set_cart_mode", "on": True})
@@ -1234,22 +1739,238 @@ def selftest() -> int:
     check("① 无 sign/m0 映射时拒绝进入笛卡尔模式（保持关节模式）",
           _cp2["no_map_rejected"])
     check("门禁：未使能时拒绝进入笛卡尔模式", _cp2["disabled_rejected"])
+    check("②h 回零进门：映射缺 home_motor 时跳过回零（原位进门）",
+          _cp2["home_skip_no_field"])
     if _cp2["solver"]:
         _ti = _cp2["tick"]
         check("② 笛卡尔单帧逆解正常返回（ok 或奇异冻结，不抛异常）",
               bool(_ti.get("ok")) or bool(_ti.get("frozen")), _ti)
         check("② 笛卡尔单帧下发的各关节目标均为有限数", _cp2["finite"])
         check("② 笛卡尔单帧目标均在各关节限位内", _cp2["in_lim"], _cp2["targets"])
+        check("②g 笛卡尔目标**累积**（反馈冻结时第 2 帧目标再前进一份 Δq，"
+              "不是每帧锚回实测 —— 修复「所有按键都只向下」）",
+              _cp2["accum_moved"] and _cp2["accum_eq_dq"],
+              (_cp2["accum_moved"], _cp2["accum_eq_dq"]))
+        check("②g 目标累积不会误触「超前释放」（正常 Δq 远小于阈值）",
+              _cp2["accum_released"] is False, _cp2["accum_released"])
         check("③ 进入笛卡尔后增量基准已对齐实测位置（无扰动切换）",
               _cp2["align_on"] < 1e-3, _cp2["align_on"])
         check("切回关节后增量基准同样已对齐实测位置",
               _cp2["align_off"] < 1e-3, _cp2["align_off"])
         check("笛卡尔模式确实被打开、也能切回", _cp2["cart_on"] and _cp2["cart_off"])
+        check("②i 进门期间 cart_entering=True 已广播、结束时清除（App「回零中…」依据）",
+              _cp2["entering_seen"], _cp2["entering_seen"])
+        # 2026-09-29 修复：「逆运动学模式下摇杆不起作用」的两条门禁 + 模式一致性
+        check("②c 门禁①：末端在盒外时拒绝下发（blocked=workspace）",
+              _cp2["ws_blocked"], _cp2["tick_ws"])
+        check("②c 门禁①：拒绝那一帧不得改动任何关节目标", _cp2["ws_nosend"])
+        check("②d 门禁②：σ_cmd 低于下限时拒绝下发（blocked=singular）",
+              _cp2["sing_blocked"], _cp2["tick_sing"])
+        check("②d 门禁②：拒绝那一帧不得改动任何关节目标", _cp2["sing_nosend"])
+        check("②d-bis 定向门禁：σ_min 低但 σ_cmd 够高 ⇒ 正常放行（不误杀升降/径向）",
+              _cp2["sing_dir_pass"], _cp2["tick_sing_dir"])
+        if "cm_cleared" in _cp2:
+            check("②e 柔顺请求会**正式**退出笛卡尔（前端不再显示笛卡尔）",
+                  _cp2["cm_cleared"])
+            check("②e 正式退出会把黑匣子落盘并清空缓冲（≠ 静默清标志）",
+                  _cp2["cm_dumped"])
+        else:
+            check("②e 柔顺→笛卡尔模式一致性（无重力补偿，跳过）", True)
+        if _cp2.get("sigma_rejected") is not None:
+            check("②f 门禁③：进门时 σ_max 过低必须拒绝进入笛卡尔模式",
+                  _cp2["sigma_rejected"])
+        else:
+            check("②f 进门 σ_max 门禁（逆解器不可用，跳过）", True)
+        if _cp2.get("sigma_axis_pass") is not None:
+            check("②f-bis 贴轴位形（σ_min 低、σ_max 高）必须放行进门（软件零位起步路）",
+                  _cp2["sigma_axis_pass"])
+            check("②f-ter 进门工作空间闸：轻微盒外（合成 0.038 ≤ 0.05）放行",
+                  _cp2["ws_entry_axis_pass"])
+            check("②f-ter 进门工作空间闸：深出盒（0.10 > 0.05）拒绝",
+                  _cp2["ws_entry_deep_rejected"])
+        if _cp2.get("widen_note") is not None:
+            check("②f-quater 折叠位形扩窗：ID2/ID3 都被识别并扩窗",
+                  "ID2" in _cp2["widen_note"] and "ID3" in _cp2["widen_note"],
+                  _cp2["widen_note"])
+            check("②f-quater 扩窗含进门容差余量（ID2 上限 ≥0.82 / ID3 下限 ≤−0.52）",
+                  _cp2["widen_hi2"] >= 0.82 and _cp2["widen_lo3"] <= -0.52,
+                  "hi2={} lo3={}".format(_cp2["widen_hi2"], _cp2["widen_lo3"]))
+        check("①b 任一电机使能失败 → 撤销使能并中止（enabled 保持 False）",
+              _cp2["enable_abort"])
     else:
         check("② 笛卡尔单帧（逆解器不可用，跳过）", True)
         check("③ 模式切换对齐（逆解器不可用，跳过）", True)
     check("④ ○(button 1) 的 home 消息把目标设回使能时的位姿",
           _cp2["jogged"] and _cp2["home_ok"], _cp2["home_val"])
+    if _cp2.get("cm_compliant_on"):
+        check("⑤ 柔顺模式中切笛卡尔：自动退出柔顺（不再拒绝，保持使能）",
+              _cp2["cm_compliant_off"] and _cp2["cm_cart_after_compliant"])
+        check("⑤ 自动退出柔顺时也做了无扰动对齐（增量基准 = 实测位置）",
+              _cp2["cm_align"] < 1e-3, _cp2["cm_align"])
+    else:
+        check("⑤ 柔顺→笛卡尔自动退出（无重力补偿，跳过）", True)
+
+    # ---------------- 3g. RCM 定点旋转（2026-10-11）：进门/出门/互斥/jog/σ 拒绝 ----------------
+    # 服务端 set_rcm_mode 复用进笛卡尔的门禁链；rcm 与 cart 互斥（双向自动顶掉）；
+    # rcm_jog 走 step_rcm、目标累积；σ_cmd < CART_SIGMA_STOP 拒绝下发且不崩。
+    async def _rcm_probe():
+        m = ArmWebManager()
+        out = {}
+        await m.connect("sim", None, 921600, camera_index=99)
+        await m.enable(30.0, 1.0, DEFAULT_WINDOW)
+        await asyncio.sleep(0.3)
+        out["default_off"] = (m.snapshot()["rcm_mode"] is False
+                              and m.snapshot()["rcm_pivot"] is None)
+        if m._cart_get_solver() is None:
+            out["solver"] = False
+            await m.disconnect()
+            return out
+        out["solver"] = True
+
+        # ① 互斥（cart → rcm）：先进 cart 再进 rcm，cart 必须被顶掉
+        await m.handle_message({"type": "set_cart_mode", "on": True})
+        out["cart_on_first"] = m.snapshot()["cart_mode"]
+        await m.handle_message({"type": "set_rcm_mode", "on": True})
+        snap = m.snapshot()
+        out["rcm_on"] = snap["rcm_mode"]
+        out["mutual_cart_cleared"] = (snap["cart_mode"] is False)
+        out["pivot_recorded"] = (isinstance(snap["rcm_pivot"], list)
+                                 and len(snap["rcm_pivot"]) == 3
+                                 and all(isinstance(v, float) and math.isfinite(v)
+                                         for v in snap["rcm_pivot"]))
+        out["align_on"] = _align_gap(m)
+
+        # ② rcm_jog 一帧有效：目标变化、且落在限位内
+        tgt0 = {mid: m.arm.get_target(mid) for mid in ARM_IDS}
+        out["tick"] = m._rcm_tick(0.02, 0.0, 0.05, 1.0)
+        tgt1 = {mid: m.arm.get_target(mid) for mid in ARM_IDS}
+        out["jog_moved"] = any(abs((tgt1[k] or 0.0) - (tgt0[k] or 0.0)) > 1e-9
+                               for k in ARM_IDS)
+        in_lim = True
+        for _mid in ARM_IDS:
+            _v = m.arm.get_target(_mid)
+            _lim = m.arm.limiter.limit_of(_mid)
+            if _v is None or not math.isfinite(float(_v)):
+                in_lim = False
+            elif float(_v) < _lim.pos_min - 1e-9 or float(_v) > _lim.pos_max + 1e-9:
+                in_lim = False
+        out["jog_in_lim"] = in_lim
+        # WS 路由也要能走通（不抛异常）
+        await m.handle_message({"type": "rcm_jog", "droll": 0.02, "dpitch": 0.0,
+                                "dt": 0.05, "factor": 1.0})
+        out["ws_route_ok"] = True
+
+        # ③ 回中零帧短路：不改任何目标
+        tgt2 = {mid: m.arm.get_target(mid) for mid in ARM_IDS}
+        t0 = m._rcm_tick(0.0, 0.0, 0.05, 1.0)
+        tgt3 = {mid: m.arm.get_target(mid) for mid in ARM_IDS}
+        out["zero_frame_short"] = (t0.get("ok") is True and t0.get("sent") is None
+                                  and tgt2 == tgt3)
+
+        # ④ σ 拒绝不崩：伪造 sigma_cmd 低于 CART_SIGMA_STOP → 整帧拒绝、目标不动
+        _slv = m._cart_solver
+        _orig_step_rcm = _slv.step_rcm
+        tgt_before = {mid: m.arm.get_target(mid) for mid in ARM_IDS}
+
+        def _fake_step_rcm(*a, **k):
+            dq, info = _orig_step_rcm(*a, **k)
+            info = dict(info)
+            info["sigma_min"] = 0.001
+            info["sigma_cmd"] = 0.001
+            return dq, info
+
+        _slv.step_rcm = _fake_step_rcm
+        try:
+            out["tick_sing"] = m._rcm_tick(0.02, 0.0, 0.05, 1.0)
+        finally:
+            _slv.step_rcm = _orig_step_rcm
+        tgt_after = {mid: m.arm.get_target(mid) for mid in ARM_IDS}
+        out["sing_blocked"] = (out["tick_sing"].get("blocked") == "singular"
+                               and not out["tick_sing"].get("ok"))
+        out["sing_nosend"] = all(tgt_after[k] == tgt_before[k] for k in ARM_IDS)
+
+        # ⑤ 互斥（rcm → cart）：进 cart 自动退 rcm
+        await m.handle_message({"type": "set_cart_mode", "on": True})
+        snap2 = m.snapshot()
+        out["cart_wins"] = (snap2["cart_mode"] is True and snap2["rcm_mode"] is False
+                            and snap2["rcm_pivot"] is None)
+
+        # ⑥ 出门：rcm 进门 → set off → 恢复关节模式 + pivot 清空
+        await m.handle_message({"type": "set_cart_mode", "on": False})
+        await m.handle_message({"type": "set_rcm_mode", "on": True})
+        out["rcm_reenter"] = m.snapshot()["rcm_mode"]
+        await m.handle_message({"type": "set_rcm_mode", "on": False})
+        snap3 = m.snapshot()
+        out["rcm_off"] = (snap3["rcm_mode"] is False and snap3["rcm_pivot"] is None)
+        out["align_off"] = _align_gap(m)
+
+        await m.disconnect()
+        return out
+
+    _rp = asyncio.run(_rcm_probe())
+    check("RCM：默认关闭且无固定点", _rp["default_off"])
+    if _rp.get("solver"):
+        check("RCM① 先进 cart 再进 rcm：cart 被顶掉（互斥）",
+              _rp["cart_on_first"] and _rp["rcm_on"] and _rp["mutual_cart_cleared"],
+              (_rp["cart_on_first"], _rp["rcm_on"], _rp["mutual_cart_cleared"]))
+        check("RCM① 进门记录固定点 rcm_pivot（3 维有限）", _rp["pivot_recorded"],
+              _rp["pivot_recorded"])
+        check("RCM① 进门后增量基准已对齐实测位置（无扰动切换）",
+              _rp["align_on"] < 1e-3, _rp["align_on"])
+        check("RCM② rcm_jog 一帧有效（目标变化）", _rp["jog_moved"],
+              _rp["tick"])
+        check("RCM② rcm_jog 目标均在各关节限位内", _rp["jog_in_lim"])
+        check("RCM② WS 路由 set_rcm_mode/rcm_jog 可走通（不抛异常）",
+              _rp["ws_route_ok"])
+        check("RCM③ 回中零帧短路（ok 且不动目标）", _rp["zero_frame_short"],
+              _rp["zero_frame_short"])
+        check("RCM④ σ_cmd 低于下限拒绝下发（blocked=singular）", _rp["sing_blocked"],
+              _rp["tick_sing"])
+        check("RCM④ 拒绝那一帧不得改动任何关节目标（不崩）", _rp["sing_nosend"])
+        check("RCM⑤ rcm 中进 cart：rcm 被顶掉且 pivot 清空", _rp["cart_wins"])
+        check("RCM⑥ 重进后 set off 恢复关节模式 + pivot 清空",
+              _rp["rcm_reenter"] and _rp["rcm_off"], (_rp["rcm_reenter"], _rp["rcm_off"]))
+        check("RCM⑥ 退出后增量基准已对齐实测位置", _rp["align_off"] < 1e-3,
+              _rp["align_off"])
+    else:
+        check("RCM 全链路（逆解器不可用，跳过）", True)
+
+    # ---------------- 3c. 逆解对「多圈读数」的不变量（2026-09-28 实机踩点）----------------
+    # 实机 ID5 读出 5.764，而 URDF 软限位是 (−1.20, 1.20) —— 这是**同一物理位形**的
+    # 另一个圈数。未做 2π 平移时后果很重：`limit_weights` 会算出 1.4e4（该关节被变相
+    # 踢出逆解），`step()` 末尾的硬钳制更会把本帧增量**强行**改成 −4.56 rad。
+    try:
+        from arm_control.teleop_cartesian import (
+            DEFAULT_WORKSPACE, CartesianSolver, blas_path_ok)
+        _sv_ok = bool(blas_path_ok()) and CartesianSolver().available
+    except Exception:  # noqa: BLE001
+        _sv_ok = False
+    if not _sv_ok:
+        check("3c 多圈读数不变量（逆解器不可用，跳过）", True)
+    else:
+        _sv = CartesianSolver(sigma_freeze=0.0)
+        _q_in = {1: 0.0, 2: -0.6, 3: 0.7, 4: 0.3, 5: -0.5}
+        _q_wrap = dict(_q_in)
+        _q_wrap[5] = _q_in[5] + 2.0 * math.pi      # 同一物理位形，多绕一圈
+        _v_in, _v_wrap = _sv._qvec(_q_in), _sv._qvec(_q_wrap)
+        check("3c 多圈 q 被平移回软限位区间（ID5 +2π → 原值）",
+              abs(float(_v_wrap[4]) - _q_in[5]) < 1e-9, float(_v_wrap[4]))
+        check("3c 平移不改变 FK 位姿（_qvec 逐元素一致）",
+              float(max(abs(_v_in - _v_wrap))) < 1e-9,
+              float(max(abs(_v_in - _v_wrap))))
+        _w_wrap = _sv.limit_weights(_q_wrap)
+        check("3c 平移后限位权重不再被多圈读数放大（≤ 2）",
+              float(_w_wrap.max()) <= 2.0, float(_w_wrap.max()))
+        # 关节已在限位**外**：只允许往回走，且绝不能被强改成单帧大跳变
+        _q_out = dict(_q_wrap)
+        _q_out[2] = 0.70 + 0.5                      # 高于 ID2 上限 0.70
+        _dq, _info = _sv.step(_q_out, (0.0, 0.0, 0.006), 0.0, 0.0, 0.05,
+                              dict(DEFAULT_WORKSPACE))
+        check("3c 已在限位外的关节只被允许往回走（ID2：dq ≤ 0）",
+              float(_dq.get(2, 0.0)) <= 1e-12, _dq.get(2))
+        check("3c 限位硬钳制不再制造单帧大跳变（|dq| ≤ max_joint_step）",
+              float(max(abs(v) for v in _dq.values())) <= _sv.max_joint_step + 1e-9,
+              float(max(abs(v) for v in _dq.values())))
 
     # ---------------- 4. 无相机占位帧 ----------------
     jpg = placeholder_jpeg("test")
@@ -1304,6 +2025,8 @@ def main(argv=None) -> int:
     p.add_argument("--selftest", action="store_true", help="离线自检（不启服务）")
     p.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0）")
     p.add_argument("--port", type=int, default=8010, help="监听端口（默认 8010）")
+    p.add_argument("--reload", action="store_true",
+                   help="代码改动自动重启（开发调试用；重载瞬间串口会断开，需重新连接）")
     args = p.parse_args(argv)
 
     if args.selftest:
@@ -1333,7 +2056,8 @@ def main(argv=None) -> int:
     print("            周围无人、零位已标定。急停按钮永远可见。")
     print("=" * 68)
     uvicorn.run("arm_web.app:app", host=args.host, port=args.port,
-                reload=False, log_level="info")
+                reload=bool(args.reload), reload_dirs=["arm_web"],
+                log_level="info")
     return 0
 
 

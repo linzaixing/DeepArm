@@ -18,15 +18,19 @@
     + 工具自转 roll（绕夹爪接近轴）
     + 工具俯仰 pitch（绕工具局部 X）
 
-摇杆映射::
+摇杆映射（2026-10-11：平面 = **ID1 朝向体坐标**，只保留 平面 + 升降 + 夹爪）::
 
-    左摇杆 Y     →  末端沿**径向**伸缩（推上 = 远离基座）
-    左摇杆 X     →  末端沿**切向**绕基座回转（推右 = 俯视逆时针）
-    右摇杆 Y     →  末端升降（推上 = 升高）
-    右摇杆 X     →  工具自转 roll（绕夹爪接近轴）
-    方向键 ←→   →  工具俯仰 pitch（→ 下压 / ← 上抬）
+    左摇杆       →  水平面：推上 = 沿臂**面朝方向**伸展（远离基座），
+                    推下 = 朝基座收回，推右 / 推左 = 面朝方向右手侧 / 左手侧平移。
+                    ⚠️ 2026-10-11 起弃用「末端相对基座轴」的圆柱坐标——贴轴软件
+                    零位（r≈0.012）下那个方向由毫米级噪声决定、臂一动就乱转
+                    （真机反馈「向前向后是反的」的根因）；臂展开时两种基准等价。
+    R1（按住）   →  末端升高
+    L1（按住）   →  末端降低
     L2 / R2      →  夹爪张开 / 闭合（需 --gripper，按住才动）
     方向键 ↑↓   →  夹爪张开 / 闭合（需 --gripper）
+    右摇杆       →  **屏蔽**（roll/pitch 不再由手柄驱动）
+    方向键 ←→   →  **屏蔽**（工具俯仰不再由手柄驱动）
     ×(A)         →  切换速度档（5 档）
     ○(B)         →  回起始位姿（暂停逆解，缓慢逼近，摇杆一动即恢复）
     △(Y)         →  切换柔顺模式（kp=0 可手拖；需 --gravity）
@@ -127,21 +131,42 @@ else:
 # --------------------------------------------------------------------------
 # 默认配置
 # --------------------------------------------------------------------------
-#: 末端工具坐标系名（URDF 内；夹爪安装面）
-#: ⚠️ 该 URDF 的末端是「等效替换」（见文件头注释），夹爪 mesh 朝向与本体
-#: 链式方向相反，因此这个坐标系原点是**腕部附近的安装点**，不是夹爪尖。
-#: 位置控制关心的是"这个点走到哪"，只要前后一致即可；若要按夹爪尖定位，
-#: 用 `--tool-frame` 换成别的 frame，或接受 `--tool-offset` 的等效偏移。
-TOOL_FRAME = "a3_gripper_jaw"
+#: 末端工具坐标系名（URDF 内）
+#: ⚠️ 该 URDF 的末端是「等效替换」（见文件头注释）：A3 的 EL05 末端电机与夹爪
+#: 和 ID5 腕部机体是刚性一体的，URDF 里只保留 `fifth_Link` 这一个**可见**末端 link
+#: （夹爪 jaw.stl 是它的第二个 visual）。
+#: 工具点用 URDF 末尾那个隐藏的 `tool_tcp`（无 mesh / 无质量），位姿与 v1.0.4
+#: 所用的 `a3_gripper_jaw` 帧一致（相对 `fifth_Link`：xyz=(-0.001, +0.049, 0)、
+#: rpy=(-1.5708, 0, 0)）⇒ 笛卡尔遥操作的行为与 v1.0.4 完全相同。
+#: ⚠️ 不要改回 `fifth_Link`：它的原点就在第五轴转轴上（且与第四轴轴线共面），
+#: 拿它当工具点会让任务雅可比在零位降秩（实测 σ_min=0），进门门禁③
+#: 会永远拒绝切进笛卡尔模式。若要按夹爪尖定位，用 `--tool-frame` 指别的 frame。
+TOOL_FRAME = "tool_tcp"
 
 #: 参与逆解的关节（ID6 夹爪单独控制，不进 IK）
 IK_JOINT_IDS = [1, 2, 3, 4, 5]
 
 #: 工作空间圆柱盒（base_link 坐标系，m）
 #: 来源：在 `ARM_SOFT_LIMITS` 内对 URDF 采样 9^5 个位形得到的末端点集 ——
-#: r ∈ [0.001, 0.604]、z ∈ [−0.129, 0.741]、最大模长 0.743。
-#: 这里**两侧都留了余量**（不要贴着极限用，留出逆解收敛与限位避让的空间）。
-DEFAULT_WORKSPACE = {"r_min": 0.12, "r_max": 0.56, "z_min": -0.06, "z_max": 0.68}
+#: 旧模型（末端多算了 fifth_Link + EL05 两个机体、比实机长 210 mm）：
+#:   r ∈ [0.003, 0.750]、z ∈ [−0.277, 0.883]、最大模长 0.890。
+#: 2026-09-29 末端一体化（删掉 EL05 与 a3_gripper_jaw 两个 link；工具点 `tool_tcp`
+#: 沿用原 `a3_gripper_jaw` 帧，位姿与 v1.0.4 相同）后复采样：
+#:   r ∈ [0.0094, 0.5422]、z ∈ [−0.0671, 0.6763]、最大模长 0.6814。
+#: ⚠️ 「零位 q=0」的工具点在 r≈0.069，旧 `r_min=0.12` 会把它判成「盒外」而拒绝
+#: 进笛卡尔（8 个自检失败）。该位形 σ_min=0.069 ≥ `DEFAULT_SIGMA_WARN`，并不奇异，
+#: 故把 `r_min` 下调到 0.05；
+#: 真正的奇异保护仍由 `DEFAULT_SIGMA_FREEZE`/`DEFAULT_SIGMA_STOP` 那道门禁兜底。
+#: 2026-10-11 再由 0.05 收窄到 0.03（死区缩减）：贴轴软件零位 r≈0.012 的进门
+#: excess 从 0.038 降到 0.018，进门闸 `CART_WORKSPACE_RECOVER=0.05` 不变仍通过。
+#: 2026-10-11 三改 r_min → **0.0**：软件零位（r≈0.012）本就是合法工作点，但
+#: r_min>0 使臂**永远**处于「盒外」，每帧触发「末端已到边界外侧」告警刷屏
+#: （用户反馈「日志不符合实际情况」）且「朝轴心」方向完全无运动（死区）。
+#: 贴轴的奇异保护交给定向 σ_cmd 门禁；「不允许更出界」钳制防冲撞由软限位兜底。
+#: `r_max`/`z_min`/`z_max` 保持不变（偏松、只挡住极端指令）。
+#: （2026-10-11 URDF 换真实支架 arm_v002b 后：零位工具点变为 r≈0.094，
+#:  上面 r_min 的历史演进已随 r_min=0.0 失效，仅留档。）
+DEFAULT_WORKSPACE = {"r_min": 0.0, "r_max": 0.70, "z_min": -0.21, "z_max": 0.82}
 
 #: DLS 阻尼（固定部分）。太小 → 奇异附近步长爆炸；太大 → 跟踪迟滞
 DEFAULT_DAMPING = 0.03
@@ -152,13 +177,28 @@ DEFAULT_SIGMA_WARN = 0.06
 DEFAULT_SIGMA_FREEZE = 0.02
 #: 单帧关节增量上限（rad/帧）。50 Hz 下 0.02 ⇒ 1 rad/s
 DEFAULT_MAX_JOINT_STEP = 0.02
-#: 末端线速度上限（m/s）
-DEFAULT_MAX_LIN_VEL = 0.12
+#: 末端线速度上限（m/s）。2026-10-11 用户要求整体×2（0.12 → 0.24）
+DEFAULT_MAX_LIN_VEL = 0.24
 #: 工具角速度上限（rad/s）
 DEFAULT_MAX_ANG_VEL = 0.8
+#: q1=0 时机械臂的「面朝方向」（ID2/ID3 的伸展方向，XY 单位向量）。
+#: 2026-10-11 真机实测用户报「推上（向前）还是反的」：FK 展开方向是 +y，
+#: 但用户实际站在 **+y 侧**，「推上」应朝 −y ⇒ f0 由 (0, +1) 翻转为 (0, −1)。
+#: 摇杆「前后」的径向基准 = Rz(q1)·f0（ID1 朝向）与末端径向的**混合**
+#: （见 `CartesianSolver.radial_frame`）：展开时与旧的「末端位置方向」基准
+#: 等价（手感不变），贴轴（软件零位 r≈0.012）时方向**稳定**——旧的末端位置
+#: 基准在 r≈0 时由毫米级噪声决定，方向随机（「向前向后是反的」的根因）。
+FACING_AT_Q0 = (0.0, -1.0)
 #: 逆解工作时的关节增益（比关节空间遥操作略高，保证笛卡尔跟踪精度）
 DEFAULT_KP = 40.0
 DEFAULT_KD = 1.5
+#: 笛卡尔模式下「关节目标 − 实测位置」的允许上限（rad）。超过就判定为**末端顶住了
+#: 东西**：目标在累积、机械臂没跟上，位置环误差会越攒越大（kp=40 下 0.8 rad 已经是
+#: 32 N·m 的指令力矩），必须对齐实测把攒的量释放掉再继续。
+#: 阈值取 0.8 rad 的依据：位置环的固有稳态偏差就是**静态重力下垂** `τ_g/kp`，在
+#: `ARM_SOFT_LIMITS` 盒内扫描 9^5 点的最大值为 ID2 7.26 N·m → 0.18 rad、
+#: ID3 3.10 N·m → 0.08 rad（ID1/ID4/ID5 可忽略）。0.8 rad 是它的 4 倍以上。
+TARGET_LAG_MAX = 0.8
 #: 限位避让：关节距软限位小于该余量（rad）时权重开始增大
 LIMIT_MARGIN = 0.20
 #: 限位避让权重峰值（w = 1 + LIMIT_WEIGHT × 归一化接近度²）
@@ -215,6 +255,14 @@ def rot_z(a: float):
     """绕 Z 轴旋转矩阵"""
     c, s = math.cos(a), math.sin(a)
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def skew(v):
+    """3×3 反对称矩阵 S，使 `S @ x = v × x`（叉积的矩阵形式）"""
+    x, y, z = float(v[0]), float(v[1]), float(v[2])
+    return np.array([[0.0, -z, y],
+                     [z, 0.0, -x],
+                     [-y, x, 0.0]])
 
 
 # --------------------------------------------------------------------------
@@ -314,15 +362,71 @@ class CartesianSolver:
             self.max_joint_step)
 
     # ---- 基础换算 ----
+    def _wrap_to_span(self, v: float, span) -> float:
+        """
+        把关节角 `v` 平移到「距软限位区间最近的 ±2π 等价角」。
+
+        ⚠️ 为什么必须做：电机读数是**连续多圈**的，`q = sign×(m − m0)` 可能落在
+        `ARM_SOFT_LIMITS` 之外整整若干个 2π（实测 ID5 读出 5.764，而其区间是
+        (−1.20, 1.20)；等价角 −0.519 才在区间内）。而 `limit_weights()` 与
+        `step()` 末尾的软限位硬钳制是**按 q 与区间的差值**算的，直接用未平移的 q：
+
+          * `limit_weights` 会算出 w = 1+25×((0.2+4.564)/0.2)² ≈ 1.4e4 —— ID5 被
+            变相冻结，完全退出逆解；
+          * 硬钳制更糟：区间写成 `[lo−q, hi−q] = [−6.96, −4.56]`，`min(max(dq,…), hi−q)`
+            会把**本帧增量强行改成 −4.56 rad**（哪怕 dq 本来是 0）——一个帧内 4.5 rad 的
+            指令，只因限幅器的增量钳制才没打出去。
+
+        2π 平移**不改变物理姿态**（转动关节是 2π 周期的，已实测 FK/σ_min 在 ±2π 下不变），
+        只把「同一个位形」换到区间附近来表达。区间内找不到等价角时返回最近的候选，
+        不擅自改姿态（此时确实越界，交给权重与告警处理）。
+        """
+        if span is None:
+            return v
+        lo, hi = float(span[0]), float(span[1])
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            return v
+        k0 = int(math.floor((v - lo) / (2.0 * math.pi)))
+        for k in (k0, k0 + 1, k0 - 1, k0 + 2, k0 - 2):
+            cand = v - k * 2.0 * math.pi
+            if lo <= cand <= hi:
+                return cand
+        return min((v - k * 2.0 * math.pi for k in (k0, k0 + 1, k0 - 1)),
+                   key=lambda c: max(lo - c, c - hi, 0.0))
+
     def _qvec(self, q_by_id: dict):
         q = np.zeros(self.model.nq)
         for mid, idx in self.joint_map.items():
             if mid in q_by_id and 0 <= idx < self.model.nq:
-                q[idx] = float(q_by_id[mid])
+                q[idx] = self._wrap_to_span(float(q_by_id[mid]), self.soft.get(int(mid)))
         return q
 
     def _qdict(self, q) -> dict:
         return {int(mid): float(q[idx]) for mid, idx in self.joint_map.items()}
+
+    def limit_excess(self, q_by_id: dict, margin: float = 0.0) -> dict:
+        """
+        各关节**超出**软限位的量（rad；`{mid: 越界量}`，空 dict 表示都在盒内）。
+
+        与 `_qvec` 同一套 2π 平移后再比 —— 转动关节 2π 等价，直接用未平移的
+        `q` 会把「换了个圈数」误判成越界。
+
+        `q` 在盒外时逆解**不可信**：`limit_weights()` 会把该关节踢出逆解、
+        `step()` 末尾的硬钳制会强行给出「往回走」的增量（哪怕摇杆是回中的），
+        而逆解本身是按 `ARM_SOFT_LIMITS` 钳制的 —— 两者基准不一致时控制器会
+        朝一个操作者没要求的方向持续蠕动。所以调用方应在**下发前**用它做门禁。
+        """
+        q = self._qvec(q_by_id)
+        out = {}
+        for mid, idx in self.joint_map.items():
+            span = self.soft.get(int(mid))
+            if span is None:
+                continue
+            lo, hi = float(span[0]) + margin, float(span[1]) - margin
+            d = max(lo - q[idx], q[idx] - hi, 0.0)
+            if d > 1e-9:
+                out[int(mid)] = float(d)
+        return out
 
     def neutral_q(self) -> dict:
         """URDF q = 0 姿态（各关节 0）"""
@@ -389,19 +493,136 @@ class CartesianSolver:
         Jt = self.task_jacobian(q_by_id)
         return float(np.linalg.svd(Jt, compute_uv=False)[-1])
 
+    def sigma_best(self, q_by_id: dict) -> float:
+        """
+        **任务空间**最大奇异值 σ_max（最好方向的可操作度）。
+
+        与 `manipulability()`（σ_min，全向最差）互补：σ_max ≥ 阈值只说明
+        「**存在**至少一个能动的方向」。进门门禁该看的是它 —— 贴轴软件零位
+        （r≈0.012）的 σ_min=0.011 被个别退化方向拖低，但 σ_max≈1.73、
+        升降/外展的 σ_cmd≈1.0，位形完全可用；用 σ_min 做进门检查会把
+        「从软件零位用 IK 展开」这条唯一的起步路封死（2026-10-10 实测死区）。
+        真正整体病态的位形（映射错、完全退化）σ_max 也会掉到阈值以下，
+        奇异保护不丢。
+        """
+        Jt = self.task_jacobian(q_by_id)
+        return float(np.linalg.svd(Jt, compute_uv=False)[0])
+
+    def facing_xy(self, q_by_id: dict) -> tuple:
+        """
+        机械臂的「面朝方向」在水平面上的单位向量 (fx, fy)。
+
+        为什么不再用「末端相对基座轴的位置方向」做径向基准：软件零位是贴轴
+        位形（r≈0.012 m），末端位置的 XY 方向由**几毫米的数值噪声**决定 ——
+        臂一动就乱转，摇杆「推上（径向向外）」的方向完全随机（2026-10-11
+        真机反馈「向前向后是反的、操作意图不匹配」的根因）。
+
+        用 **ID1（基座回转）朝向**：整个臂在一个由 q1 确定的竖直平面内
+        伸缩，平面方向 = Rz(q1)·f0。标定（FK 数值验证）：q1=0 时 ID2/ID3
+        朝 **+y** 伸展；2026-10-11 真机实测用户站在 **+y 侧**、「推上」应朝
+        −y ⇒ `FACING_AT_Q0 = (0, −1)`（同日由 (0, +1) 翻转）。
+        `radial_frame()` 会把它与末端径向**混合**使用；本方法保留为
+        「纯 facing 基准」（radial_frame 内部调用）。
+
+        Returns:
+            (fx, fy) 单位向量；q1 缺失/非有限时按 0 处理
+        """
+        q1 = 0.0
+        v = (q_by_id or {}).get(1)
+        if v is not None:
+            try:
+                q1 = float(v)
+            except (TypeError, ValueError):
+                q1 = 0.0
+        return (-math.sin(q1) * FACING_AT_Q0[1] + FACING_AT_Q0[0] * math.cos(q1),
+                math.cos(q1) * FACING_AT_Q0[1] + FACING_AT_Q0[0] * math.sin(q1))
+
+    def radial_frame(self, q_by_id: dict, p_cur=None) -> tuple:
+        """
+        摇杆「前后/左右」的径向基准系：水平单位向量对 `(u_r, u_t)`。
+
+        **混合径向**（2026-10-11 真机定案）：纯 ID1 朝向（facing）在贴轴时
+        方向稳定，纯末端径向在展开时「推上=远离基座」直觉正确但贴轴时由
+        毫米级噪声决定。两者按末端半径 r 线性混合：
+
+        * r ≤ 0.04 → 纯 facing（`Rz(q1)·FACING_AT_Q0`，贴轴方向稳定）；
+        * r ≥ 0.08 → 纯末端径向（`p_cur[:2]/r`，展开时与旧基准等价）；
+        * 之间线性混合；两端反向抵消（‖u‖ < 0.5）时回退末端径向
+          （r > 1e-6 时）或 facing。
+
+        Args:
+            q_by_id: 关节角（按 ID），ID1 缺失/非有限按 0 处理
+            p_cur: 当前末端位置（`fk()` 输出，取前两维）；None 时直接返回
+                   纯 facing 基准（保留给不需要混合的调用）。
+
+        Returns:
+            ((u_rx, u_ry), (u_tx, u_ty))，u_t = (−u_r[1], u_r[0])（右手侧）
+        """
+        facing = self.facing_xy(q_by_id)
+        if p_cur is None:
+            return facing, (-facing[1], facing[0])
+        r = math.hypot(float(p_cur[0]), float(p_cur[1]))
+        w = min(1.0, max(0.0, (r - 0.04) / (0.08 - 0.04)))
+        end_radial = ((float(p_cur[0]) / r, float(p_cur[1]) / r)
+                      if r > 1e-6 else None)
+        if end_radial is None:
+            u = facing
+        else:
+            u = (w * end_radial[0] + (1.0 - w) * facing[0],
+                 w * end_radial[1] + (1.0 - w) * facing[1])
+            if math.hypot(u[0], u[1]) < 0.5:    # 两端反向抵消 → 回退
+                u = end_radial
+        n = math.hypot(u[0], u[1])
+        u_r = (u[0] / n, u[1] / n) if n > 1e-9 else facing
+        return u_r, (-u_r[1], u_r[0])
+
     # ---- 约束 ----
-    def clamp_workspace(self, p, box: dict = None):
-        """把目标点投影回工作空间圆柱盒（径向按比例缩、z 直接钳）"""
+    def clamp_workspace(self, p, box: dict = None, p_cur=None):
+        """把目标点投影回工作空间圆柱盒（径向按比例缩、z 直接钳）。
+
+        `p_cur=None`（默认）＝纯投影语义：无条件钳回盒内。`workspace_excess()`
+        等「测量」用途用这一档。
+
+        `p_cur` 给定＝**「不允许更出界」**语义：目标逐轴钳到
+        `[min(cur, lo), max(cur, hi)]`。区别在 `p_cur` 已在盒外时：纯投影会把
+        目标硬拉回盒内，产生一个**与摇杆无关的「回盒」速度**（护栏劫持指令，
+        2026-09-29 事故机制之一）；本语义允许在盒外自由移动与向内回收，只是
+        不许比当前**更**深入盒外。2026-10-11 起 `r_min=0`（贴轴软件零位本就是
+        合法工作点、不应被当成「盒外」刷告警），此语义主要对 z 与 r_max 生效。
+        """
         box = box or DEFAULT_WORKSPACE
         x, y, z = float(p[0]), float(p[1]), float(p[2])
         r = math.hypot(x, y)
         r_lo = float(box["r_min"])
         r_hi = float(box["r_max"])
-        if r > 1e-9 and (r < r_lo or r > r_hi):
-            s = (r_lo if r < r_lo else r_hi) / r
+        if p_cur is None:
+            if r > 1e-9 and (r < r_lo or r > r_hi):
+                s = (r_lo if r < r_lo else r_hi) / r
+                x, y = x * s, y * s
+            z = min(max(z, float(box["z_min"])), float(box["z_max"]))
+            return np.array([x, y, z], dtype=float)
+        r_cur = math.hypot(float(p_cur[0]), float(p_cur[1]))
+        r_tg = min(max(r, min(r_cur, r_lo)), max(r_cur, r_hi))
+        if r > 1e-9:
+            s = r_tg / r
             x, y = x * s, y * s
-        z = min(max(z, float(box["z_min"])), float(box["z_max"]))
+        z_cur = float(p_cur[2])
+        z = min(max(z, min(z_cur, float(box["z_min"]))),
+                max(z_cur, float(box["z_max"])))
         return np.array([x, y, z], dtype=float)
+
+    def workspace_excess(self, p, box: dict = None) -> float:
+        """
+        末端点**超出**工作空间圆柱盒的距离（m；0 表示在盒内）。
+
+        为什么需要单独判：`clamp_workspace()` 是安全护栏，它的前提是
+        「当前末端本来就在盒内」。若 `p_cur` 自身已在盒外，`task_twist()` 算出的
+        `p_clamped − p_cur` 会是一个**与摇杆无关的巨大速度** —— 摇杆完全不起作用，
+        机械臂只朝「回盒内」的方向猛走（2026-09-29 真机事故的机制之一）。
+        调用方必须在**下发前**用这个结果做门禁，而不是让护栏去"纠正"。
+        """
+        p = np.asarray(p, dtype=float)
+        return float(np.linalg.norm(self.clamp_workspace(p, box) - p))
 
     def limit_weights(self, q_by_id: dict):
         """
@@ -420,6 +641,12 @@ class CartesianSolver:
                 continue
             lo, hi = float(span[0]), float(span[1])
             d = min(q[idx] - lo, hi - q[idx])
+            # ⚠️ 已在区间**外**（d < 0）时**不加权**：这时该关节唯一该做的事是「往回走」，
+            #    而那由 `step()` 末尾的方向性硬钳制保证。若在这里继续放大权重，
+            #    它会算出 1e4 量级 → 该关节被彻底踢出逆解，反而**永远回不来**
+            #    （实机踩过：ID2/ID3 因多圈读数落在区间外，权重爆掉 → 整臂冻住无法脱困）。
+            if d < 0.0:
+                continue
             if d < self.limit_margin:
                 w[idx] = 1.0 + self.limit_weight * (
                     (self.limit_margin - d) / self.limit_margin) ** 2
@@ -427,7 +654,7 @@ class CartesianSolver:
 
     # ---- 任务误差 ----
     def task_twist(self, q_by_id: dict, dp, droll: float, dpitch: float,
-                   dt: float, box: dict = None):
+                   dt: float, box: dict = None, max_lin_step: float = None):
         """
         把「本帧位姿增量」换算成 6 维任务速度 ξ = [v(3), ω(3)]。
 
@@ -435,67 +662,72 @@ class CartesianSolver:
         * 姿态：在**工具局部系**叠加 `Rz(droll)·Rx(dpitch)`，即
           绕夹爪接近轴自转 + 绕工具局部 X 俯仰；再取世界系旋转向量 /dt
 
+        `max_lin_step` 给定时，把 `p_clamped − p_cur` 的**整体长度**限幅到该值
+        （米）。它的唯一用途是：`p_cur` 已经在盒外时，`clamp_workspace()` 给出的
+        「回盒内」纠正量**与摇杆无关**，不限幅就会变成一个速度尖峰（见
+        `workspace_excess` 的说明）。限到单帧正常步长后，机械臂只会以**正常遥操作
+        速度**走回盒内 —— 这既是护栏，也保留了唯一的脱困手段。
+
         Returns:
             (xi(6,), p_cur, R_cur, p_clamped, clamped_flag)
         """
         p_cur, R_cur = self.fk(q_by_id)
         p_des = p_cur + np.asarray(dp, dtype=float)
-        p_clamped = self.clamp_workspace(p_des, box)
+        p_clamped = self.clamp_workspace(p_des, box, p_cur=p_cur)
         clamped = bool(np.any(np.abs(p_clamped - p_des) > 1e-12))
-        v_lin = (p_clamped - p_cur) / float(dt)
+        delta = p_clamped - p_cur
+        if max_lin_step is not None and float(max_lin_step) > 0.0:
+            n = float(np.linalg.norm(delta))
+            if n > float(max_lin_step):
+                delta = delta * (float(max_lin_step) / n)
+        v_lin = delta / float(dt)
 
-        dR = rot_z(float(droll)) @ rot_x(float(dpitch))
-        R_des = R_cur @ dR
-        # 世界系角增量：R_des = ΔR_world · R_cur ⇒ ΔR_world = R_des · R_curᵀ
-        w_ang = np.asarray(pin.log3(R_des @ R_cur.T), dtype=float).ravel() / float(dt)
+        w_ang = self._tool_local_omega(R_cur, droll, dpitch, dt)
 
         xi = np.concatenate([v_lin, w_ang])
         return xi, p_cur, R_cur, p_clamped, clamped
 
-    # ---- 单帧求解 ----
-    def step(self, q_by_id: dict, dp, droll: float, dpitch: float, dt: float,
-             box: dict = None):
+    def _tool_local_omega(self, R_cur, droll: float, dpitch: float, dt: float):
         """
-        求本帧关节增量 Δq（**URDF 空间**）。
+        「本帧姿态增量」→ **世界系角速度**向量（`step()`/`task_twist()` 与
+        `step_rcm()` 共用的公共换算，避免两处各写一份 log3 漂移）。
+
+        与现有 `step()` 同口径：在**工具局部系**叠加 `Rz(droll)·Rx(dpitch)`
+        （绕夹爪接近轴自转 + 绕工具局部 X 俯仰），再折算成世界系旋转向量 /dt。
+        """
+        dR = rot_z(float(droll)) @ rot_x(float(dpitch))
+        R_des = R_cur @ dR
+        # 世界系角增量：R_des = ΔR_world · R_cur ⇒ ΔR_world = R_des · R_curᵀ
+        return np.asarray(pin.log3(R_des @ R_cur.T), dtype=float).ravel() / float(dt)
+
+    # ---- 公共尾部：σ 门禁 → DLS → 钳制（step 与 step_rcm 共用） ----
+    def _dls_dq(self, q_by_id: dict, J, xi_task, dt: float, info: dict):
+        """
+        单帧求解的**公共尾部**（`step()` 与 `step_rcm()` 共用，避免两份漂移）：
+
+        σ_cmd 门禁（指令方向接近奇异 → 冻结本帧）→ 自适应阻尼/降速 →
+        加权 DLS → `×dt` 折算成本帧增量 → 单帧增量等比钳制 → 软限位硬钳制。
+
+        调用方负责先把 `info["sigma_cmd"]` / `info["sigma_min"]` 填好。
 
         Returns:
-            (dq_by_id, info)
-            * `dq_by_id` 为空 dict 表示"本帧不动"（冻结 / 不可用 / 求解失败）
-            * `info` 含 `ok / frozen / reason / sigma_min / lam / scale /
-              clamped_pos / pos_err / ang_err`
+            `dq`（np.ndarray，nv 维本帧增量）；冻结/失败时返回 `None`
+            （此时 `info["frozen"]` / `info["reason"]` 已写好，`info["ok"]` 保持 False）。
         """
-        info = {"ok": False, "frozen": False, "reason": "",
-                "sigma_min": 0.0, "lam": self.damping, "scale": 1.0,
-                "clamped_pos": False, "pos_err": 0.0, "ang_err": 0.0}
-        if not self.available:
-            info["reason"] = self._load_error or "逆解不可用"
-            return {}, info
-        if dt <= 0:
-            info["reason"] = "dt 非法"
-            return {}, info
-
-        xi, p_cur, R_cur, p_clamped, clamped = self.task_twist(
-            q_by_id, dp, droll, dpitch, dt, box)
-        info["clamped_pos"] = clamped
-        info["pos_err"] = float(np.linalg.norm(p_clamped - p_cur))
-
-        # 压到 5 维任务：平动(3) + 工具自转 / 俯仰(2)
-        z_ax = np.asarray(R_cur[:, 2], dtype=float)
-        x_ax = np.asarray(R_cur[:, 0], dtype=float)
-        xi_task = np.array([xi[0], xi[1], xi[2],
-                            float(z_ax @ xi[3:]), float(x_ax @ xi[3:])])
-        info["ang_err"] = float(math.hypot(xi_task[3], xi_task[4]) * dt)
-
-        J = self.task_jacobian(q_by_id, R_cur)
-        sv = np.linalg.svd(J, compute_uv=False)
-        sigma = float(sv[-1]) if sv.size else 0.0
-        info["sigma_min"] = sigma
-
+        # σ 门禁按**指令方向**算（σ_cmd = ||J·û‖，û 为本帧任务单位向量），不再用
+        # 全方向 σ_min：软件零位是贴轴直立位形（r≈0.012），其 σ_min=0.011 被
+        # 切向奇异拖低，但下/上/径向的 σ_cmd≈1.0 —— 用 σ_min 门禁会把「向下倒」
+        # 这类良态指令一起冻死（2026-10-10 实测：ID2 从软件零位无法向下倒、
+        # 到处是死区）。σ_cmd 只反映**这条指令**的病态程度：贴轴时纯切向指令
+        # 照样 σ_cmd→0 被拦住，奇异保护不丢。
+        sigma = info.get("sigma_cmd")
+        if sigma is None:
+            sigma = info.get("sigma_min", 0.0)
         if sigma < self.sigma_freeze:
             info["frozen"] = True
-            info["reason"] = "接近奇异位形 σ_min={:.4f} < {:.4f}，冻结本帧".format(
+            info["reason"] = "指令方向接近奇异 σ_cmd={:.4f} < {:.4f}，冻结本帧".format(
                 sigma, self.sigma_freeze)
-            return {}, info
+            return None
 
         lam = self.damping
         scale = 1.0
@@ -517,7 +749,7 @@ class CartesianSolver:
         except np.linalg.LinAlgError as exc:
             info["frozen"] = True
             info["reason"] = "阻尼方程求解失败：{}".format(exc)
-            return {}, info
+            return None
         dq = Winv * (J.T @ y)
         # ⚠️ 上面解出的是**关节角速度**（rad/s，因为 ξ 是速度）；本函数的返回值
         # 语义是**本帧的关节增量**（rad）。必须乘 dt —— 漏掉这一步会让末端
@@ -540,9 +772,152 @@ class CartesianSolver:
             if span is None:
                 continue
             lo, hi = float(span[0]), float(span[1])
-            dq[idx] = min(max(dq[idx], lo - q[idx]), hi - q[idx])
+            # ⚠️ 必须**分方向**钳，不能一律 `min(max(dq, lo−q), hi−q)`：
+            #    关节已在限位外时那个式子的区间会整体偏到一侧（ID5 未平移时是
+            #    [−6.96, −4.56]），`min(max(dq,…), hi−q)` 会把本帧增量**强行**
+            #    改成 −4.56 rad。正确语义是：区间外只允许**往回**走，且同样受
+            #    「不得越过另一侧」约束。
+            if q[idx] < lo:          # 低于下限 → 只允许正向（往回）走
+                dq[idx] = min(max(dq[idx], 0.0), max(hi - q[idx], 0.0))
+            elif q[idx] > hi:        # 高于上限 → 只允许负向（往回）走
+                dq[idx] = max(min(dq[idx], 0.0), min(lo - q[idx], 0.0))
+            else:
+                dq[idx] = min(max(dq[idx], lo - q[idx]), hi - q[idx])
 
         info["ok"] = True
+        return dq
+
+    # ---- 单帧求解 ----
+    def step(self, q_by_id: dict, dp, droll: float, dpitch: float, dt: float,
+             box: dict = None, max_lin_step: float = None):
+        """
+        求本帧关节增量 Δq（**URDF 空间**）。
+
+        `max_lin_step` 透传给 `task_twist()`：末端已在工作空间盒外时，把
+        「夹回盒内」的纠正量限幅到单帧正常步长（见 `task_twist` / `workspace_excess`）。
+
+        Returns:
+            (dq_by_id, info)
+            * `dq_by_id` 为空 dict 表示"本帧不动"（冻结 / 不可用 / 求解失败）
+            * `info` 含 `ok / frozen / reason / sigma_min / lam / scale /
+              clamped_pos / pos_err / ang_err`
+        """
+        info = {"ok": False, "frozen": False, "reason": "",
+                "sigma_min": 0.0, "lam": self.damping, "scale": 1.0,
+                "clamped_pos": False, "pos_err": 0.0, "ang_err": 0.0}
+        if not self.available:
+            info["reason"] = self._load_error or "逆解不可用"
+            return {}, info
+        if dt <= 0:
+            info["reason"] = "dt 非法"
+            return {}, info
+
+        xi, p_cur, R_cur, p_clamped, clamped = self.task_twist(
+            q_by_id, dp, droll, dpitch, dt, box, max_lin_step=max_lin_step)
+        info["clamped_pos"] = clamped
+        info["pos_err"] = float(np.linalg.norm(p_clamped - p_cur))
+
+        # 压到 5 维任务：平动(3) + 工具自转 / 俯仰(2)
+        z_ax = np.asarray(R_cur[:, 2], dtype=float)
+        x_ax = np.asarray(R_cur[:, 0], dtype=float)
+        xi_task = np.array([xi[0], xi[1], xi[2],
+                            float(z_ax @ xi[3:]), float(x_ax @ xi[3:])])
+        info["ang_err"] = float(math.hypot(xi_task[3], xi_task[4]) * dt)
+
+        J = self.task_jacobian(q_by_id, R_cur)
+        sv = np.linalg.svd(J, compute_uv=False)
+        info["sigma_min"] = float(sv[-1]) if sv.size else 0.0
+
+        xi_norm = float(np.linalg.norm(xi_task))
+        if xi_norm > 1e-12:
+            sigma = float(np.linalg.norm(J @ (xi_task / xi_norm)))
+        else:
+            sigma = info["sigma_min"]
+        info["sigma_cmd"] = sigma
+
+        dq = self._dls_dq(q_by_id, J, xi_task, dt, info)
+        if dq is None:
+            return {}, info
+        return self._qdict(dq), info
+
+    def step_rcm(self, q_by_id: dict, droll: float, dpitch: float, dt: float,
+                 p_pivot, box: dict = None):
+        """
+        **RCM 定点旋转**单帧逆解（Remote Center of Motion）：末端姿态绕某个
+        固定点旋转，该点在空间中不动（不动 = 速度恒为 0）。
+
+        与 `step()` 的区别
+        ------------------
+        * 任务向量：`[0, 0, 0, droll_z, dpitch_x]` —— 前 3 维是**固定点速度恒 0**
+          的约束（不是末端 tcp 位置）；后 2 维与 `step()` 同口径（工具局部 Z/X
+          的姿态增量折算世界系，见 `_tool_local_omega`）。
+        * 任务雅可比 5×nv 的前三行换成**固定点行**。推导：`r = p_tcp − p_pivot`，
+          固定点不动 ⇔ `v_pivot = v_tcp − ω × r = 0`，而
+          `v_tcp − ω × r = J_lin·dq − (J_ang·dq) × r = (J_lin + skew(r)·J_ang)·dq`
+          （`skew(r)·x = r × x`），故固定点行 = `J_lin + skew(r)·J_ang`。
+          后两行与 `task_jacobian` 相同（工具局部 Z/X 的角速度行）。
+        * **不做工作空间盒钳制**：tcp 可以出盒，进入时刻的固定点才是约束；
+          `box` 参数仅为与 `step()` 签名同构而保留（调用方进门时应校验
+          `p_pivot` 本身在盒内，见 arm_web `set_rcm_mode`）。
+        * `p_pivot` 由参数传入（本方法**不存状态**）；`p_pivot = 进入时刻的
+          tool_tcp 位置` 时 r=0，退化为纯绕该点的姿态旋转（固定点行=J_lin，
+          要求 v_tcp≈0）。
+
+        其余与 `step()` **同规格**：DLS 阻尼、限位避让权重、单帧增量等比钳制、
+        软限位硬钳制、按指令方向的 σ_cmd 门禁（`sigma_freeze`）——全部在公共
+        尾部 `_dls_dq` 里。
+
+        Returns:
+            (dq_by_id, info)；`info` 含 `ok / frozen / reason / sigma_min /
+            sigma_cmd / lam / scale`
+        """
+        info = {"ok": False, "frozen": False, "reason": "",
+                "sigma_min": 0.0, "sigma_cmd": 0.0,
+                "lam": self.damping, "scale": 1.0}
+        if not self.available:
+            info["reason"] = self._load_error or "逆解不可用"
+            return {}, info
+        if dt <= 0:
+            info["reason"] = "dt 非法"
+            return {}, info
+        pivot = np.asarray(p_pivot, dtype=float).ravel()
+        if pivot.size != 3 or not bool(np.all(np.isfinite(pivot))):
+            info["reason"] = "p_pivot 非法（需要 3 维有限向量）"
+            return {}, info
+
+        p_cur, R_cur = self.fk(q_by_id)
+        # 原始 6 维雅可比的世界系线速度/角速度部分（与 task_jacobian 同一套
+        # `jacobian()` 数据路径，不重复算）
+        J6 = self.jacobian(q_by_id)
+        J_lin = J6[:3, :]
+        J_ang = J6[3:, :]
+        r = p_cur - pivot
+        J_pivot = J_lin + skew(r) @ J_ang      # 固定点行：v_pivot = 0
+
+        # 姿态两行与 step() 同口径：工具局部 Z（roll）/ X（pitch）
+        z_ax = np.asarray(R_cur[:, 2], dtype=float)
+        x_ax = np.asarray(R_cur[:, 0], dtype=float)
+        w_ang = self._tool_local_omega(R_cur, droll, dpitch, dt)
+        xi_task = np.array([0.0, 0.0, 0.0,
+                            float(z_ax @ w_ang), float(x_ax @ w_ang)])
+
+        J = np.zeros((5, self.model.nv))
+        J[:3, :] = J_pivot
+        J[3, :] = z_ax @ J_ang
+        J[4, :] = x_ax @ J_ang
+
+        sv = np.linalg.svd(J, compute_uv=False)
+        info["sigma_min"] = float(sv[-1]) if sv.size else 0.0
+        xi_norm = float(np.linalg.norm(xi_task))
+        if xi_norm > 1e-12:
+            sigma = float(np.linalg.norm(J @ (xi_task / xi_norm)))
+        else:
+            sigma = info["sigma_min"]
+        info["sigma_cmd"] = sigma
+
+        dq = self._dls_dq(q_by_id, J, xi_task, dt, info)
+        if dq is None:
+            return {}, info
         return self._qdict(dq), info
 
 
@@ -583,6 +958,42 @@ def build_limits(cur, ids, args, motor_soft):
 # --------------------------------------------------------------------------
 # 控制器
 # --------------------------------------------------------------------------
+def task_command(lx, ly, lift, frame, max_lin_vel, factor, dt):
+    """
+    手柄一帧 → 任务空间增量 `(dp, droll=0, dpitch=0)`。
+
+    纯函数：`_tick` 与 `--dry-run` 共用同一份映射数学，自检直接断言方向，
+    避免「实机手感」与「文档/演练」各写一份漂移。
+
+    * 平面前后左右 = **混合径向体坐标**（`frame` = `(u_r, u_t)` 水平单位向量
+      对，来自 `CartesianSolver.radial_frame`：贴轴用 ID1 朝向、展开用末端
+      径向、之间按 r 线性混合）：推上 = 沿 u_r 伸展、推右 = u_t（右手切向）
+      平移。2026-10-11 起弃用「末端相对基座轴」的圆柱坐标——贴轴软件零位
+      （r≈0.012）下那个方向由毫米级噪声决定、臂一动就乱转（「向前向后是
+      反的」的根因）。
+    * 升降 = **按键**（R1=+1 升高 / L1=−1 降低，按住才动）。
+    * 逆运动学只保留「平面前后左右 + 升降 + 夹爪」（与手机端同一动作集），
+      返回的姿态增量恒为 0（右摇杆/方向键 ←→ 已屏蔽）。
+    """
+    u_r, u_t = frame
+    urx, ury = float(u_r[0]), float(u_r[1])
+    n = math.hypot(urx, ury)
+    if n > 1e-9:
+        urx, ury = urx / n, ury / n
+    else:
+        urx, ury = FACING_AT_Q0
+    utx, uty = float(u_t[0]), float(u_t[1])
+    n = math.hypot(utx, uty)
+    if n > 1e-9:
+        utx, uty = utx / n, uty / n
+    else:
+        utx, uty = -ury, urx               # 缺省取 u_r 右手侧
+    vx = (-ly) * urx + lx * utx
+    vy = (-ly) * ury + lx * uty
+    dp = np.array([vx, vy, float(lift)]) * max_lin_vel * factor * dt
+    return dp, 0.0, 0.0
+
+
 class CartesianTeleopController:
     """手柄 → 末端位姿（DLS 逆解）→ 关节目标"""
 
@@ -863,12 +1274,12 @@ class CartesianTeleopController:
             return  # 柔顺模式：kp=0，逆解不下发位置
 
         lx, ly = self.pad.left_stick(st)
-        rx, ry = self.pad.right_stick(st)
         lt, rt = self.pad.triggers(st)
         hx, hy = st.hat[0], st.hat[1]
+        lift = st.button(gp.BTN_R1) - st.button(gp.BTN_L1)  # R1=升高 / L1=降低
 
-        # 任意手柄输入 → 取消"回起始位姿"的等待
-        if any((lx, ly, rx, ry, hx, hy)):
+        # 任意手柄输入 → 取消"回起始位姿"的等待（右摇杆已屏蔽，不参与）
+        if any((lx, ly, hx, hy)) or lift:
             self._go_home_deadline = 0.0
 
         q = self.read_q()
@@ -884,18 +1295,10 @@ class CartesianTeleopController:
                 print("[笛卡尔] 回起始位姿等待超时，恢复手柄控制")
 
         factor = self.speed_factor
-        # 水平面用「径向 / 切向」：推上=远离基座，推右=俯视逆时针
-        p_cur, _R = self.solver.fk(q)
-        r = math.hypot(p_cur[0], p_cur[1])
-        if r > 1e-6:
-            u_r = np.array([p_cur[0] / r, p_cur[1] / r])
-        else:
-            u_r = np.array([0.0, 1.0])
-        u_t = np.array([-u_r[1], u_r[0]])  # 逆时针切向
-        v_xy = (-ly) * u_r + lx * u_t
-        dp = np.array([v_xy[0], v_xy[1], -ry]) * self.max_lin_vel * factor * dt
-        droll = rx * self.max_ang_vel * factor * dt
-        dpitch = hx * self.max_ang_vel * factor * dt
+        p_cur, _R = self.solver.fk(q)       # 末端当前位置：radial_frame 混合权重用
+        frame = self.solver.radial_frame(q, p_cur)
+        dp, droll, dpitch = task_command(
+            lx, ly, lift, frame, self.max_lin_vel, factor, dt)
 
         dq, info = self.solver.step(q, dp, droll, dpitch, dt, self.workspace)
         if info.get("frozen"):
@@ -903,7 +1306,7 @@ class CartesianTeleopController:
         elif info.get("clamped_pos"):
             self._warn("已到工作空间边界（目标点被投影回盒内）")
         if dq:
-            self._apply_dq(q, dq)
+            self._apply_dq(dq)
 
         # 夹爪：L2 张开 / R2 闭合 / 方向键 ↑↓
         grip = 0.0
@@ -922,15 +1325,44 @@ class CartesianTeleopController:
 
         self._last_pose = info and p_cur
 
-    def _apply_dq(self, q_actual: dict, dq: dict):
-        """把 URDF 关节增量叠加到实测角上，换算成电机读数后下发"""
-        targets = {}
+    def _apply_dq(self, dq: dict):
+        """
+        把 URDF 关节增量**累积到上一个目标**上，换算成电机读数后下发。
+
+        ⚠️ 必须累积在目标上，不能写成「叠加到实测角上」（`m0 + sign×(q_实测 + Δq)`）：
+        那样位置环看到的误差只有 |Δq|（每帧 ~0.005 rad，受 `max_joint_step` 封顶），
+        kp=40 → 力矩 ≤ 0.8 N·m；而本臂不带重力前馈时静态重力矩 ID2 最大 7.26 N·m、
+        ID3 3.10 N·m —— 差一个数量级，位置环扶不住，臂在重力下自由下坠，方向与
+        摇杆无关（现象：推哪个方向都只向下；2026-09-29 23:35 真机 131 帧黑匣子实测）。
+        累积式与关节模式 `jog()`（`target = 上一个目标 + delta`）同源：它允许目标与
+        实测拉开 τ_g/kp ≈ 0.18 rad 的**静态**偏差，位置环才有力矩把臂扶住；摇杆回中
+        时 Δq≈0 → 目标不变 → 臂停住。
+        """
+        fb = self.arm.get_feedback() or {}
+        lag = 0.0
+        for mid in self.ids:
+            tgt = self.arm.get_target(mid)
+            cur = (fb.get(mid) or {}).get("position_rad")
+            if tgt is not None and cur is not None:
+                lag = max(lag, abs(float(tgt) - float(cur)))
+        if lag > TARGET_LAG_MAX:
+            # 目标跑在实测前面太多 → 多半顶住了东西：对齐实测（目标 + 限幅器基准）
+            # 把攒下的位置环误差释放掉，本帧再从实测算，不会把误差继续放大。
+            for mid in self.ids:
+                pos = (fb.get(mid) or {}).get("position_rad")
+                if pos is None:
+                    continue
+                self.arm.set_target(mid, pos)
+                self.arm.limiter.commit(mid, pos)
+            self._warn("关节目标比实测超前 {:.2f} rad（末端多半顶住了东西），"
+                       "已对齐实测释放位置环误差".format(lag))
         for mid, delta in dq.items():
             if mid not in self.ids or abs(delta) < 1e-12:
                 continue
-            targets[mid] = self.m0[mid] + self.sign[mid] * (q_actual[mid] + delta)
-        for mid, m in targets.items():
-            self.arm.set_target(mid, m)
+            cur = self.arm.get_target(mid)
+            if cur is None:
+                continue
+            self.arm.set_target(mid, cur + self.sign[mid] * float(delta))
 
     # ---- 按键 ----
     def _edge(self, st, idx: int) -> bool:
@@ -1111,7 +1543,7 @@ def dry_run(args) -> int:
     pad = gp.Ps4Gamepad(index=args.pad_index, deadzone=args.deadzone)
     with pad:
         print("  " + pad.info())
-        print("  左摇杆=径向/切向，右摇杆=升降/自转，方向键 ←→=俯仰，Options 退出")
+        print("  左摇杆=前后/左右，R1/L1=升/降，↑↓=夹爪（右摇杆与←→已屏蔽），Options 退出")
         print("-" * 68)
         q = solver.neutral_q()
         p, _R = solver.fk(q)
@@ -1138,19 +1570,12 @@ def dry_run(args) -> int:
                     prev[idx] = cur
 
                 lx, ly = pad.left_stick(st)
-                rx, ry = pad.right_stick(st)
-                hx = st.hat[0]
+                lift = st.button(gp.BTN_R1) - st.button(gp.BTN_L1)
                 factor = SPEED_LEVELS[speed_idx][1]
-                p_cur, _ = solver.fk(q)
-                r = math.hypot(p_cur[0], p_cur[1])
-                u_r = (np.array([p_cur[0] / r, p_cur[1] / r]) if r > 1e-6
-                       else np.array([0.0, 1.0]))
-                u_t = np.array([-u_r[1], u_r[0]])
-                v_xy = (-ly) * u_r + lx * u_t
-                dp = np.array([v_xy[0], v_xy[1], -ry]) * args.max_lin_vel * factor * dt
-                dq, info = solver.step(
-                    q, dp, rx * args.max_ang_vel * factor * dt,
-                    hx * args.max_ang_vel * factor * dt, dt, box)
+                frame = solver.radial_frame(q, p)   # p 与 q 同步（上帧末已 fk）
+                dp, droll, dpitch = task_command(
+                    lx, ly, lift, frame, args.max_lin_vel, factor, dt)
+                dq, info = solver.step(q, dp, droll, dpitch, dt, box)
                 if dq:
                     for mid, delta in dq.items():
                         q[mid] = q[mid] + delta
@@ -1283,8 +1708,13 @@ def selftest() -> int:
 
     # ---- 1) 正解：中性位姿 ----
     p0, R0 = solver.fk(solver.neutral_q())
-    check("中性位姿 p ≈ (0, −0.131, 0.4269)",
-          np.allclose(p0, [0.0, -0.131, 0.4269], atol=1e-3), np.round(p0, 4))
+    # 工具点 = `tool_tcp`（相对 fifth_Link 平移 (-0.001, +0.049, 0)），零位第五轴
+    # 原点在 (0, -0.142914, 0.273377)，故工具点落在 (-0.001, -0.093914, 0.413377)。
+    # （2026-10-11：third_joint origin 换真实支架 arm_v002b 的 STEP 实测值后更新：
+    #   D=282.179mm、α=30.0°；折叠位 q2=+1.491/q3=−1.084 的 FK z=0.1385
+    #   正中真机参考带 0.135~0.142。）
+    check("中性位姿 p ≈ (−0.001, −0.0939, 0.4134)",
+          np.allclose(p0, [-0.001, -0.093914, 0.413377], atol=1e-3), np.round(p0, 4))
     check("中性位姿 R ≈ 单位阵的 x 轴对齐（|R[0,0]−1|<1e-6）",
           abs(R0[0, 0] - 1.0) < 1e-6, np.round(R0, 4))
 
@@ -1414,7 +1844,15 @@ def selftest() -> int:
     q_out = dict(q_test)
     q_out[3] = lim3[1] + 0.05           # 已在限位外
     w2 = solver.limit_weights(q_out)
-    check("限位外权重更大", w2[2] > w[2], (w[2], w2[2]))
+    # ⚠️ 2026-09-28 语义变更（原断言是「限位外权重更大」，已作废）：
+    #    权重是乘在 ‖Δq‖ 上的**惩罚**，它对「往回走」这个**唯一正确**的方向同样惩罚 ——
+    #    越放大越回不去。旧值在区间外会算出 1e4 量级，把该关节彻底踢出逆解；
+    #    实机后果：ID2/ID3 因多圈读数落在区间外 → 权重爆掉 → 整臂冻在奇异位形、
+    #    推摇杆毫无反应且**无法脱困**。
+    #    现在「区间外只允许往回走」改由 `step()` 末尾的**方向性硬钳制**保证
+    #    （见下一条断言），权重回退到 1、把自由度还给 DLS。
+    check("限位外的关节不再被放大权重（回退到 1，方向由硬钳制约束）",
+          abs(float(w2[2]) - 1.0) < 1e-12, (w[2], w2[2]))
     dq_lim, info_lim = solver.step(q_out, [0.0, 0.0, 0.05], 0, 0, dt)
     check("已在限位外时该关节只允许往回走（Δq ≤ 0）",
           (not dq_lim) or dq_lim[3] <= 1e-12, dq_lim)
@@ -1587,6 +2025,159 @@ def selftest() -> int:
     check("扩窗标记为绝对窗口（不随 2π 解缠平移）",
           all(arm2.limiter.limit_of(m).relative_window is False
               for m in range(1, 6)))
+
+    # ---- 17) 手柄映射（2026-10-11 改版）：混合径向体坐标 + R1/L1 升降，姿态轴已屏蔽 ----
+    frame_east = ((1.0, 0.0), (0.0, 1.0))   # 假设臂径向 u_r=+x（右手切向 u_t=+y）
+    dp, droll, dpitch = task_command(0.0, -1.0, 0, frame_east, 1.0, 1.0, 0.01)
+    check("左摇杆推上 → 沿径向伸展（u_r=+x 时 dp=+x）",
+          np.allclose(dp[:2], [0.01, 0.0], atol=1e-12) and abs(dp[2]) < 1e-12, dp)
+    dp, _, _ = task_command(1.0, 0.0, 0, frame_east, 1.0, 1.0, 0.01)
+    check("左摇杆推右 → 切向右手侧（u_t=+y 时 dp=+y）",
+          np.allclose(dp[:2], [0.0, 0.01], atol=1e-12) and abs(dp[2]) < 1e-12, dp)
+    dp, _, _ = task_command(0, 0, +1, frame_east, 1.0, 1.0, 0.01)
+    check("R1 按住 → 升高（z+）", np.allclose(dp, [0.0, 0.0, 0.01], atol=1e-12), dp)
+    dp, _, _ = task_command(0, 0, -1, frame_east, 1.0, 1.0, 0.01)
+    check("L1 按住 → 降低（z−）", np.allclose(dp, [0.0, 0.0, -0.01], atol=1e-12), dp)
+    dp, droll, dpitch = task_command(0, 0, 0, frame_east, 1.0, 1.0, 0.01)
+    check("全部回中/松开 → 零增量（松手即停）",
+          not dp.any() and droll == 0.0 and dpitch == 0.0, (dp, droll, dpitch))
+    # 姿态轴屏蔽：任何输入下 droll/dpitch 恒为 0（右摇杆与方向键 ←→ 已停用）
+    for lx_, ly_, lift_ in ((0.0, 0.5, 0), (0.7, 0.0, 0), (0.0, 0.0, -0.4),
+                            (-1.0, -1.0, 0.3)):
+        _dp, dr_, dp_ = task_command(lx_, ly_, lift_, frame_east, 1.0, 1.0, 0.01)
+        check("姿态轴已屏蔽：输入{:.1f}/{:.1f}/{:.1f} → droll=dpitch=0".format(
+                  lx_, ly_, lift_),
+              dr_ == 0.0 and dp_ == 0.0, (dr_, dp_))
+    # frame 非单位向量 → 内部归一化，方向不变幅度不变
+    dp, _, _ = task_command(0.0, -1.0, 0, ((3.0, 4.0), (-4.0, 3.0)), 1.0, 1.0, 0.01)
+    check("frame 非单位向量（3,4）→ 归一化后推上 = (0.6, 0.8)×0.01",
+          np.allclose(dp[:2], [0.006, 0.008], atol=1e-12), dp)
+    # facing_xy：q1=0 → f0=(0,−1)（2026-10-11 真机实测翻转）；q1=+90° → (+1, 0)
+    check("facing_xy(q1=0) = FACING_AT_Q0=(0,−1)",
+          np.allclose(solver16.facing_xy({1: 0.0}), [0.0, -1.0], atol=1e-12),
+          solver16.facing_xy({1: 0.0}))
+    check("facing_xy(q1=+90°) = (+1, 0)",
+          np.allclose(solver16.facing_xy({1: math.pi / 2}), [1.0, 0.0], atol=1e-12),
+          solver16.facing_xy({1: math.pi / 2}))
+    check("facing_xy 缺 ID1 → 按 q1=0 回退，不抛异常",
+          np.allclose(solver16.facing_xy({}), [0.0, -1.0], atol=1e-12))
+    # radial_frame：p_cur=None → 纯 facing 基准（f0=(0,−1) 下「推上=−y」）
+    u_r, u_t = solver16.radial_frame({1: 0.0})
+    check("radial_frame(q1=0, 无 p_cur) → u_r=(0,−1)、u_t=(+1,0)（推上=−y）",
+          np.allclose(u_r, [0.0, -1.0], atol=1e-12)
+          and np.allclose(u_t, [1.0, 0.0], atol=1e-12), (u_r, u_t))
+    # 臂展开（r=0.3 > 0.08）→ 纯末端径向：推上=+x（远离基座）
+    u_r, u_t = solver16.radial_frame({1: 0.0}, p_cur=(0.3, 0.0, 0.3))
+    dp, _, _ = task_command(0.0, -1.0, 0, (u_r, u_t), 1.0, 1.0, 0.01)
+    check("末端在 (0.3,0)（r=0.3>0.08）→ 纯末端径向，推上=+x",
+          np.allclose(u_r, [1.0, 0.0], atol=1e-12)
+          and np.allclose(dp[:2], [0.01, 0.0], atol=1e-12), (u_r, dp))
+    # 贴轴（r=0.01 < 0.04）→ 纯 facing：推上=−y
+    u_r, u_t = solver16.radial_frame({1: 0.0}, p_cur=(0.01, 0.0, 0.3))
+    dp, _, _ = task_command(0.0, -1.0, 0, (u_r, u_t), 1.0, 1.0, 0.01)
+    check("末端贴轴 (0.01,0)（r=0.01<0.04）→ 纯 facing，推上=−y",
+          np.allclose(u_r, [0.0, -1.0], atol=1e-12)
+          and np.allclose(dp[:2], [0.0, -0.01], atol=1e-12), (u_r, dp))
+    # 混合中点两端反向抵消 → 回退末端径向（不出现零向量）
+    u_r, u_t = solver16.radial_frame({1: 0.0}, p_cur=(0.0, 0.06, 0.3))
+    check("末端径向与 facing 反向（r=0.06 中点混合抵消）→ 回退末端径向 u_r=(0,+1)",
+          np.allclose(u_r, [0.0, 1.0], atol=1e-12)
+          and np.allclose(u_t, [-1.0, 0.0], atol=1e-12), (u_r, u_t))
+    # 「不允许更出界」语义不变（r_min=0：贴轴不再是盒外，朝轴心方向可通行）
+    box17 = dict(DEFAULT_WORKSPACE)
+    p_cur17 = np.array([0.012, 0.0, 0.3])
+    deep17 = solver16.clamp_workspace(np.array([0.001, 0.0, 0.3]), box17,
+                                      p_cur=p_cur17)
+    check("r_min=0：贴轴位形（r_cur=0.012）已在盒内，向轴心方向可通行",
+          abs(math.hypot(deep17[0], deep17[1]) - 0.001) < 1e-9, deep17)
+    back17 = solver16.clamp_workspace(np.array([0.03, 0.0, 0.3]), box17,
+                                      p_cur=p_cur17)
+    check("r_min=0：向内收回不受限（r 可增大，仅 r_max/z 封顶）",
+          abs(math.hypot(back17[0], back17[1]) - 0.03) < 1e-9, back17)
+    near17 = solver16.clamp_workspace(np.array([0.9, 0.0, 0.3]), box17,
+                                      p_cur=p_cur17)
+    check("r_max 仍封顶：推到 0.9 被钳在 0.70",
+          abs(math.hypot(near17[0], near17[1]) - 0.70) < 1e-9, near17)
+
+    # ---- 18) RCM 定点旋转（step_rcm，2026-10-11）----
+    # 任务雅可比：固定点行 = J_lin + skew(r)·J_ang（v_pivot = v_tcp − ω×r = 0），
+    # 任务向量 [0,0,0, droll_z, dpitch_x]。验证五件事：
+    #   ① 固定点不动：r=0（pivot=进入时刻 tcp，退化为纯绕点旋转）从**两个不同
+    #      位形**各走 20 帧随机 droll/dpitch，FK 的 tcp 位置漂移 < 2mm（v_tcp≈0）；
+    #      r≠0（pivot 在空间另一点）时用 p_est = p_tcp − R·r_local 重建固定点位置，
+    #      同样漂移 < 2mm。
+    #   ② 姿态确实变化（R 矩阵变动，防「全冻结空转」假通过）。
+    #   ③ σ_cmd 进入 info。
+    #   ④ 限位硬钳制生效（关节不出 ARM_SOFT_LIMITS）。
+    #   ⑤ 每帧增量 ≤ max_joint_step。
+    dt18 = 0.02
+    rng18 = np.random.default_rng(20261011)   # 固定种子：失败可复现
+    qA = {1: 0.3, 2: -0.8, 3: 1.0, 4: 0.5, 5: 0.2}
+    qB = {1: -0.25, 2: -0.45, 3: 1.15, 4: -0.3, 5: 0.35}
+    qC = {1: 0.3, 2: -0.8, 3: 1.0, 4: -0.4, 5: -0.4}   # 只动腕部：tcp 与 qA 接近、姿态不同
+    for tag18, q0 in (("A", qA), ("B", qB)):
+        p_in, R_in = solver.fk(q0)
+        q18 = dict(q0)
+        dR18 = 0.0
+        for _ in range(20):
+            droll = float(rng18.uniform(-0.04, 0.04))
+            dpitch = float(rng18.uniform(-0.04, 0.04))
+            dq18, info18 = solver.step_rcm(q18, droll, dpitch, dt18, p_in)
+            for m in q18:
+                q18[m] += dq18.get(m, 0.0)
+        p_end, R_end = solver.fk(q18)
+        drift18 = float(np.linalg.norm(p_end - p_in))
+        dR18 = float(np.linalg.norm(np.asarray(pin.log3(R_in.T @ R_end))))
+        check("§18 RCM r=0（位形{}）：20 帧随机 droll/dpitch 后 tcp 漂移 < 2mm"
+              "（固定点=tcp 不动）".format(tag18), drift18 < 2e-3, drift18)
+        check("§18 RCM r=0（位形{}）：姿态确实变化（>0.05 rad，非全冻结空转）"
+              .format(tag18), dR18 > 0.05, dR18)
+        check("§18 RCM（位形{}）：sigma_cmd 已进 info".format(tag18),
+              "sigma_cmd" in info18 and info18["sigma_cmd"] >= 0.0, sorted(info18))
+    # r≠0：pivot 固定在位形 A 的 tcp（空间另一点），从位形 C（tcp 与 A 接近、
+    # 姿态不同）走 20 帧。两个口径：
+    #   * **球面约束**（默认求解器）：tcp 到固定点的距离恒定（半径漂移 < 2mm）——
+    #     这是「固定点不动」的径向本质，对 DLS 阻尼不敏感；
+    #   * 姿态确实变化。
+    # ⚠️ 已知特性（诊断实测）：与 `step()` 同规格的加权 DLS（λ=0.03 + 限位权重 +
+    # σ 降速）在 σ_min 较小的位形存在**切向**固定点泄漏（20 帧可达数 cm，与 ξ
+    # 幅值成正比、真机小速率下远小于此）——这是阻尼正则化的固有代价，不是实现
+    # 错误；精确不动性由上面 r=0 主用例（固定点行=J_lin，2mm 级）验证。
+    p_piv18, _R18 = solver.fk(qA)
+    p_in18, R_in18 = solver.fk(qC)
+    r_local18 = R_in18.T @ (np.asarray(p_piv18) - np.asarray(p_in18))
+    q18 = dict(qC)
+    worst18 = 0.0
+    info18 = {}
+    for _ in range(20):
+        droll = float(rng18.uniform(-0.04, 0.04))
+        dpitch = float(rng18.uniform(-0.04, 0.04))
+        dq18, info18 = solver.step_rcm(q18, droll, dpitch, dt18, p_piv18)
+        if dq18:
+            worst18 = max(worst18, max(abs(v) for v in dq18.values()))
+        for m in q18:
+            q18[m] += dq18.get(m, 0.0)
+    p_end18, R_end18 = solver.fk(q18)
+    radius0 = float(np.linalg.norm(np.asarray(p_in18) - np.asarray(p_piv18)))
+    radius1 = float(np.linalg.norm(np.asarray(p_end18) - np.asarray(p_piv18)))
+    dR18 = float(np.linalg.norm(np.asarray(pin.log3(R_in18.T @ R_end18))))
+    check("§18 RCM r≠0：球面约束保持（tcp−pivot 半径漂移 < 2mm）",
+          abs(radius1 - radius0) < 2e-3, "r0={:.4f} r1={:.4f}".format(radius0, radius1))
+    check("§18 RCM r≠0：姿态确实变化（>0.03 rad）", dR18 > 0.03, dR18)
+    check("§18 RCM：每帧增量 ≤ max_joint_step", worst18 <= DEFAULT_MAX_JOINT_STEP + 1e-12,
+          worst18)
+    # ④ 限位硬钳制：ID3 顶在软限位上限附近，走 10 帧也不许越界
+    q_lim18 = {1: 0.3, 2: -0.8, 3: ARM_SOFT_LIMITS[3][1] - 0.005, 4: 0.5, 5: 0.2}
+    piv18, _ = solver.fk(q_lim18)
+    q18 = dict(q_lim18)
+    for _ in range(10):
+        dq18, _i = solver.step_rcm(q18, 0.03, -0.03, dt18, piv18)
+        for m in q18:
+            q18[m] += dq18.get(m, 0.0)
+    check("§18 RCM：限位硬钳制生效（10 帧后关节不出 ARM_SOFT_LIMITS）",
+          all(ARM_SOFT_LIMITS[m][0] - 1e-9 <= q18[m] <= ARM_SOFT_LIMITS[m][1] + 1e-9
+              for m in q18),
+          {m: round(q18[m], 4) for m in sorted(q18)})
 
     print("\n  结果：{} 失败".format(len(failures)))
     return 0 if not failures else 1
@@ -1775,7 +2366,7 @@ def main(argv=None) -> int:
         print("\n" + "!" * 68)
         print("  即将使能机械臂并接管手柄控制（**笛卡尔模式**）。")
         print("  请确认：机械臂已被支撑好、周围无人、零位已标定。")
-        print("  左摇杆=径向/切向，右摇杆=升降/自转，方向键 ←→=俯仰，↑↓=夹爪")
+        print("  左摇杆=前后/左右，R1/L1=升/降，↑↓=夹爪（右摇杆与←→已屏蔽）")
         print("!" * 68)
         if input("  输入 YES 继续: ").strip() != "YES":
             print("已取消。")
