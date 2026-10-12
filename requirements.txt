@@ -1,0 +1,46 @@
+# DeepArm 机械臂控制台 —— Python 依赖清单
+#
+# 环境要求
+# --------
+# * Python **3.11** 或 3.12（3.14 与 pinocchio 不兼容；本项目开发/验证环境为 3.11）
+# * 建议使用独立 conda 环境（本项目验证环境名 arm311）：
+#
+#     conda create -n arm311 python=3.11 -y
+#     conda activate arm311
+#
+# 安装步骤
+# --------
+# 1) 先装 pinocchio（Windows 上 PyPI 没有可用包，**必须走 conda-forge**）：
+#
+#     conda install -n arm311 -c conda-forge pinocchio -y
+#
+# 2) 再装其余 pip 依赖（本文件）：
+#
+#     pip install -r requirements.txt
+#
+# 3) 验证：python -m arm_control.teleop_cartesian --selftest  → 0 失败
+#          python -m arm_web.run --selftest                   → 0 失败
+#
+# ⚠️ 安装顺序很重要：pinocchio 的 conda 包自带一套 numpy，先装它、
+#    再让 pip 解析其余依赖，可避免 numpy 版本被 pip 覆盖导致 BLAS 崩溃。
+
+# ---- 数值核心 ----
+numpy>=1.24
+
+# ---- 串口通信（MIT 模式电机帧 / AT 指令）----
+pyserial>=3.5
+
+# ---- PS4 手柄（pygame SDL 手柄后端，蓝牙/USB）----
+pygame>=2.5
+
+# ---- 相机（OpenCV 视觉抓取 / DSHOW 枚举）----
+opencv-python>=4.8
+
+# ---- 网页控制台（FastAPI + WebSocket + 静态资源服务）----
+fastapi>=0.110
+uvicorn[standard]>=0.29
+
+# ---- 重力前馈 / 运动学（pinocchio）----
+# ⚠️ 不在本文件内：Windows 必须用上面的 conda-forge 命令安装；
+#    Linux/macOS 用户可解除下一行注释改用 pip：
+# pinocchio>=2.6; sys_platform != "win32"
