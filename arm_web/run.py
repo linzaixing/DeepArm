@@ -28,6 +28,7 @@ def selftest() -> int:
 
     from arm_web.app import (
         ARM_IDS,
+        CART_BB_DIR,
         DEFAULT_WINDOW,
         GRIP_HOLD_KP,
         GRIPPER_ID,
@@ -1972,6 +1973,116 @@ def selftest() -> int:
               float(max(abs(v) for v in _dq.values())) <= _sv.max_joint_step + 1e-9,
               float(max(abs(v) for v in _dq.values())))
 
+    # ---------------- 3g. 运动权限互斥（2026-10-14「示教/回放叠加」失控）----------------
+    # 事故链：回放没停就进示教 → 回放线程逐帧 `set_target`（**不带 kp，不改增益**）、
+    #   示教环 `_tick` 逐帧 `set_gains(mid, 0.0, kd)` 把 kp 压成 0 ⇒ 「目标在跑、增益为 0」，
+    #   臂在重力下瘫软着走轨迹；点「停止并保存」恢复 kp 的**下一帧**回放仍在发轨迹点
+    #   ⇒ 机械臂自己启动。旧代码对「示教 vs 回放/笛卡尔/柔顺/抓取」**没有任何互斥**。
+    # 对策：单一「运动权限」（`_motion_owner()`，**派生**自现存权威来源，不另存状态）：
+    #   示教 / 回放 / 抓取 = 可视活动 → 互斥**拒绝**（绝不静默丢弃在录数据）；
+    #   柔顺 / 笛卡尔 / RCM = 被动 → 先无扰动退出再接管；点动 / 回位 → 被忽略。
+    try:
+        async def _motion_probe():
+            m = ArmWebManager()
+            out = {}
+            await m.connect("sim", None, 921600, camera_index=99)
+            await m.enable(30.0, 1.0, DEFAULT_WINDOW)
+            await asyncio.sleep(0.3)
+            out["idle"] = (m.snapshot()["motion"] == "idle")
+
+            # 回放必须先过「文件存在」检查才到门禁 → 造一条最小合法轨迹
+            _tp = TRAJ_DIR / "__selftest_motion__.json"
+            TRAJ_DIR.mkdir(parents=True, exist_ok=True)
+            _q0 = [float(m.arm.get_target(_mid) or 0.0) for _mid in ARM_IDS]
+            _tp.write_text(json.dumps({
+                "version": 1, "created": "selftest", "notes": "selftest",
+                "ids": list(ARM_IDS),
+                "samples": [{"t": 0.0, "q": _q0}, {"t": 0.40, "q": _q0}],
+            }, ensure_ascii=False), encoding="utf-8")
+            _bb_before = set(p.name for p in CART_BB_DIR.glob("teach_bb_*_save.json"))
+            try:
+                # ① 示教录制中 → 回放被拒绝，且**示教数据不能丢**（遗留 H3）
+                await m.record_action("start", "自检")
+                await asyncio.sleep(0.3)
+                out["teach_owner"] = (m.snapshot()["motion"] == "teach")
+                _t = m.teacher
+                await m.replay("__selftest_motion__.json")
+                out["replay_rejected"] = (m._replay_thread is None
+                                          and m._motion_owner() == "teach")
+                out["teach_preserved"] = (m.teacher is _t
+                                          and m._teaching_state() == "recording")
+                # 点动：示教期间不得插一脚（一次性改目标也不行）
+                _tgt = m.arm.get_target(1)
+                await m.jog(1, 0.05)
+                out["jog_ignored"] = (m.arm.get_target(1) == _tgt)
+                # 黑匣子：示教中逐帧有记录，且 owner / kp 正确
+                _fr = list(m._teach_bb)
+                out["bb_frames"] = (len(_fr) > 0
+                                    and all(f.get("owner") == "teach" for f in _fr))
+                out["bb_gain"] = bool(_fr and _fr[-1].get("kp")
+                                      and _fr[-1]["kp"].get(1) == 0.0)
+                await m.stop_teaching(save=True)
+                out["bb_dumped"] = (len(set(
+                    p.name for p in CART_BB_DIR.glob("teach_bb_*_save.json"))
+                    - _bb_before) >= 1)
+                out["idle_after_teach"] = (m.snapshot()["motion"] == "idle")
+
+                # ② 回放中 → 进示教被拒绝（不再「回放线程在跑、示教环把 kp 写 0」）
+                await m.replay("__selftest_motion__.json")
+                await asyncio.sleep(0.1)
+                out["replay_owner"] = (m.snapshot()["motion"] == "replay")
+                await m.start_teaching("自检")
+                out["teach_rejected"] = (m.teacher is None
+                                         or not m.teacher.is_active)
+                out["replay_kept"] = (m._motion_owner() == "replay")
+                await m.stop_replay()
+                await asyncio.sleep(0.1)
+                out["idle_after_replay"] = (m.snapshot()["motion"] == "idle")
+
+                # ③ 被动模式接管：示教停在 READY（未录制）→ 柔顺应被放行并接管。
+                #    柔顺需要重力补偿；仿真自检环境常不可用（与既有用例同款守卫）。
+                _g_ok = bool(m.gravity is not None and m.gravity.available)
+                out["gravity_ok"] = _g_ok
+                out["teach_ready_owner"] = out["compliant_took_over"] = True
+                out["compliant_off"] = True
+                if _g_ok:
+                    await m.start_teaching("自检")
+                    await asyncio.to_thread(m.teacher.stop_record)  # RECORDING → READY
+                    out["teach_ready_owner"] = (m._motion_owner() == "teach")
+                    await m.set_compliant(True)
+                    out["compliant_took_over"] = (
+                        m._compliant is True and m._motion_owner() == "compliant"
+                        and (m.teacher is None or not m.teacher.is_active))
+                    await m.set_compliant(False)
+                    out["compliant_off"] = (m._motion_owner() == "idle")
+            finally:
+                try:
+                    _tp.unlink()
+                except OSError:
+                    pass
+            return out
+
+        _mo = asyncio.run(_motion_probe())
+        check("权限① 无持有者时 motion=idle", _mo["idle"], _mo)
+        check("权限② 示教录制中：回放被拒绝且示教数据不丢",
+              _mo["teach_owner"] and _mo["replay_rejected"]
+              and _mo["teach_preserved"], _mo)
+        check("权限③ 示教中：点动被忽略（不插进示教）", _mo["jog_ignored"], _mo)
+        check("权限④ 示教黑匣子逐帧记录且 owner/kp 正确",
+              _mo["bb_frames"] and _mo["bb_gain"], _mo)
+        check("权限⑤ 停止示教时黑匣子落盘（_save.json）", _mo["bb_dumped"], _mo)
+        check("权限⑥ 回放中：进示教被拒绝、回放仍持有",
+              _mo["replay_owner"] and _mo["teach_rejected"]
+              and _mo["replay_kept"], _mo)
+        check("权限⑦ 被动模式（柔顺）在示教 READY 时可无扰动接管（重力补偿不可用则跳过）",
+              _mo["teach_ready_owner"] and _mo["compliant_took_over"]
+              and _mo["compliant_off"], _mo)
+        check("权限⑧ 各链收尾后 motion 回到 idle",
+              _mo["idle_after_teach"] and _mo["idle_after_replay"], _mo)
+    except Exception as exc:  # noqa: BLE001
+        check("运动权限互斥全链路（异常，跳过）", False,
+              "{}: {}".format(type(exc).__name__, exc))
+
     # ---------------- 4. 无相机占位帧 ----------------
     jpg = placeholder_jpeg("test")
     check("无相机占位帧可生成（cv2 可用时）", jpg == b"" or jpg[:2] == b"\xff\xd8",
@@ -2054,6 +2165,31 @@ def main(argv=None) -> int:
         print("     如需手机控制请改用: python -m arm_web.run --host 0.0.0.0")
     print("  安全提示: 先在「仿真」模式验证交互；接真机前确认机械臂已支撑好、")
     print("            周围无人、零位已标定。急停按钮永远可见。")
+    # 代码版本标记（mtime/size/pid）：多实例排查用 —— 2026-10-14「生成并执行」
+    # 复发时无法判断「到底跑的是哪份代码」，这里让每次启动都在终端留下指纹。
+    try:
+        _app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")
+        _st = os.stat(_app)
+        print("  代码版本: app.py mtime={} size={}B pid={}".format(
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_st.st_mtime)),
+            _st.st_size, os.getpid()))
+    except OSError:
+        pass
+    # 端口占用预检：Windows 上两个 uvicorn（都开了 SO_REUSEADDR）能**同时**绑同一
+    # 端口 ⇒ 两个实例各自的 100 Hz 控制环同时驱动同一台机械臂 → 互斗/猛冲
+    # （2026-10-14 复发事故的成因）。这里先探测一次，占用就拒绝启动。
+    import socket as _socket
+    _probe = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    try:
+        _probe.bind((args.host, args.port))
+    except OSError:
+        _probe.close()
+        print("  ⚠️ 端口 {} 已被占用：请先关掉旧实例再启动，切勿多开！".format(args.port))
+        print("     多开会造成两个控制环同时驱动同一台机械臂 → 互斗/猛冲。")
+        print("     查占用: netstat -ano | findstr :{}".format(args.port))
+        return 3
+    else:
+        _probe.close()
     print("=" * 68)
     uvicorn.run("arm_web.app:app", host=args.host, port=args.port,
                 reload=bool(args.reload), reload_dirs=["arm_web"],

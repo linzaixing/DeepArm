@@ -29,6 +29,7 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 
 if __package__ in (None, ""):  # 支持直接运行本文件
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -75,7 +76,8 @@ class Arm:
     """
 
     def __init__(self, transport, limits, params_map, loop_hz: float = 100.0,
-                 cmd_timeout: float = 0.02, max_consecutive_errors: int = 20):
+                 cmd_timeout: float = 0.02, max_consecutive_errors: int = 20,
+                 smooth: bool = True):
         """
         Args:
             transport: `ATTransport` 实例（**非只读模式**）
@@ -84,6 +86,10 @@ class Arm:
             loop_hz:   控制循环频率
             cmd_timeout: 单帧控制指令等待反馈的超时（秒）
             max_consecutive_errors: 连续通信失败达到该值即判定链路异常
+            smooth:    帧内插值 + 速度前馈（见 `_step`）。前端以 20 Hz 下发**阶梯**
+                       目标，关掉它则控制环会「限幅器提前追平 → 空转到下一帧」，
+                       表现为明显点动顿挫；开启后目标摊到整帧、`vel` 作前馈反馈给
+                       电机，运动连续。设为 False 即回到旧行为（排查/对比用）。
         """
         self.transport = transport
         self.limiter = SafetyLimiter(limits)
@@ -121,6 +127,17 @@ class Arm:
         self._ref_probed = {}
         self._ref_fallback = {}
         self._ref_mismatch = {}
+
+        #: 帧内插值 + 速度前馈（见 `_step`）
+        self._smooth = bool(smooth)
+        #: 前端目标更新间隔估计（秒，默认 20 Hz）。`set_target()` 按实际间隔 EMA 更新，
+        #: `_step` 用它把每帧阶梯摊成连续速度。
+        self._frame_dt = 0.05
+        self._last_set_ts = 0.0
+
+        #: 控制环时序统计（H3 排查用；环形缓冲，开销固定，不落盘）
+        self._stat_dt = deque(maxlen=600)
+        self._stat_busy = deque(maxlen=600)
 
     # ------------------------------------------------------------------
     # 只读查询
@@ -215,12 +232,31 @@ class Arm:
                     cur_kp if kp is None else float(kp),
                     cur_kd if kd is None else float(kd),
                 )
+        # 帧间隔估计：同一个 20 Hz 帧内的多关节调用间隔≈0（<5 ms）忽略；跨帧调用
+        # 间隔≈50 ms 计入 EMA。用于 `_step` 的帧内插值（见 `_smooth`）。
+        now = time.perf_counter()
+        if self._last_set_ts > 0.0:
+            gap = now - self._last_set_ts
+            if 0.005 <= gap <= 0.25:
+                self._frame_dt = 0.9 * self._frame_dt + 0.1 * gap
+        self._last_set_ts = now
 
     def set_gains(self, mid, kp, kd):
         """单独设置增益（不改目标）"""
         mid = int(mid)
         with self._lock:
             self._gains[mid] = (float(kp), float(kd))
+
+    def get_gains(self, mid=None):
+        """
+        读取当前增益（与 `set_gains` 成对）。诊断/黑匣子用 —— 「恢复 kp 的那一帧
+        误差有多大」是失控复盘的充要条件之一，所以增益必须能和 meas/last/tgt
+        一起落盘。
+        """
+        with self._lock:
+            if mid is None:
+                return dict(self._gains)
+            return self._gains.get(int(mid))
 
     def set_torque_provider(self, provider):
         """
@@ -244,6 +280,39 @@ class Arm:
             if mid is None:
                 return dict(self._targets)
             return self._targets.get(int(mid))
+
+    def timing_stats(self):
+        """
+        控制环时序统计（排查「点动顿挫」的 H3：环周期与单周期耗时是否稳定）。
+
+        返回最近 ≤600 个控制周期的：环周期 `dt` 与单周期实际耗时 `busy`
+        （含 5 关节**串行** MIT 往返）的分位数；`frame_dt_ms` 为前端目标更新
+        间隔估计。`busy/dt → 1` 说明环已饱和（串行总线来不及），调度抖动大
+        ⇒ 目标到达节奏不均，需先解决总线时序再看插值效果。
+        """
+        def _pct(arr, p):
+            s = sorted(arr)
+            if not s:
+                return None
+            k = min(len(s) - 1, max(0, int(round(p * (len(s) - 1)))))
+            return s[k]
+
+        dt = list(self._stat_dt)
+        busy = list(self._stat_busy)
+        if not dt:
+            return {"n": 0}
+        mean_dt = sum(dt) / len(dt)
+        return {
+            "n": len(dt),
+            "loop_hz": (1.0 / mean_dt) if mean_dt > 0 else 0.0,
+            "dt_ms_p50": _pct(dt, 0.5) * 1000.0,
+            "dt_ms_p95": _pct(dt, 0.95) * 1000.0,
+            "dt_ms_max": max(dt) * 1000.0,
+            "busy_ms_p50": _pct(busy, 0.5) * 1000.0,
+            "busy_ms_p95": _pct(busy, 0.95) * 1000.0,
+            "busy_ms_max": max(busy) * 1000.0,
+            "frame_dt_ms": self._frame_dt * 1000.0,
+        }
 
     # ------------------------------------------------------------------
     # 使能 / 失能
@@ -532,6 +601,9 @@ class Arm:
                 self._step(dt)
             except Exception as exc:  # noqa: BLE001
                 self._record_error("控制循环异常：{}: {}".format(type(exc).__name__, exc))
+            # 时序统计（H3）：环周期 dt 与单周期实际耗时（含 5 关节串行往返）
+            self._stat_dt.append(dt)
+            self._stat_busy.append(time.perf_counter() - now)
             self._loop_count += 1
             self._last_heartbeat = time.time()
 
@@ -586,8 +658,28 @@ class Arm:
                         )
                         tq_ff = 0.0
 
+            # ---- 帧内插值 + 速度前馈（消除 20 Hz 阶梯的「走一下停一下」）----
+            # 前端以 20 Hz 更新**目标**（每次一整个台阶，见 app.py `cart_jog` / `jog`），
+            # 控制环却是 100 Hz：不插值就是「限幅器用 max_vel 提前追平台阶 →
+            # 剩余时间空转 → 下一帧再冲」，慢推时最明显（点动顿挫）。这里把
+            # 「上一帧实发位置 → 目标」的剩余量按**帧间隔**摊到每个控制周期，并把该
+            # 速度作为 `vel` 前馈给电机（MIT 的 kd 项据此提前出力，跟随更顺、不再冲停）。
+            cmd_vel = 0.0
+            cmd_pos = target
+            prev_cmd = self.limiter.last_command(mid)
+            if self._smooth and prev_cmd is not None and dt > 0.0:
+                lim = self.limiter.limit_of(mid)
+                rem = float(target) - float(prev_cmd)
+                frame_dt = min(max(self._frame_dt, 0.01), 0.2)
+                cmd_vel = min(max(rem / frame_dt, -lim.max_vel), lim.max_vel)
+                step = cmd_vel * dt
+                if abs(step) > abs(rem):      # 本周期即可到位，不越过目标
+                    step = rem
+                    cmd_vel = step / dt
+                cmd_pos = float(prev_cmd) + step
+
             try:
-                cmd = self.limiter.clamp_command(mid, target, 0.0, tq_ff, kp, kd, dt=dt)
+                cmd = self.limiter.clamp_command(mid, cmd_pos, cmd_vel, tq_ff, kp, kd, dt=dt)
             except SafetyViolation as exc:
                 self._record_error(str(exc))
                 continue

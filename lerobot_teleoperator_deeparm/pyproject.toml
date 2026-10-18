@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot_teleoperator_deeparm"
+version = "0.1.0"
+description = "LeRobot Teleoperator 插件：DeepArm 六轴臂的 PS4 手柄遥操作（输出笛卡尔增量，喂 HIL-SERL 的 IK 管线）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+  # 只有 "契约"（特征声明 / draccus 注册）用得到；本包自身逻辑无 lerobot 依赖
+  "lerobot>=0.6.1",
+]
+
+[project.optional-dependencies]
+# 真机读手柄需要 pygame（arm_control.gamepad 用它做 SDL2 后端）。
+# 刻意不设为硬依赖：离线自检 / 只跑 robot 层的机器不必装 SDL。
+pygame = ["pygame>=2.5"]
+
+[project.entry-points."lerobot.teleoperators"]
+# 值是**模块路径**（import 时触发 @TeleoperatorConfig.register_subclass("deeparm_teleop")），
+# 与 LeRobot BYOH 约定一致。注意 LeRobot 的 register_third_party_plugins() 只按
+# **发行版名前缀** `lerobot_teleoperator_` 匹配后再 import_module(发行版名)，
+# 因此发行名与顶层包名必须都用下划线。
+deeparm_teleop = "lerobot_teleoperator_deeparm.deeparm_teleop"
+
+[tool.setuptools.packages.find]
+include = ["lerobot_teleoperator_deeparm*"]

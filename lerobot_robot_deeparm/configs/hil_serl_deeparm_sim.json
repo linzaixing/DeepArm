@@ -1,0 +1,73 @@
+{
+  "env": {
+    "name": "real_robot",
+    "fps": 10,
+    "robot": {
+      "type": "deeparm",
+      "id": "deeparm",
+      "backend": "sim",
+      "enable_on_connect": true,
+      "ws_url": "ws://127.0.0.1:8010/ws",
+      "cam_url": "http://127.0.0.1:8010/api/camera/snapshot",
+      "image_size": [128, 128],
+      "max_delta": 0.02,
+      "kp": 20.0,
+      "kd": 1.0,
+      "window": 0.6,
+      "state_timeout": 1.0,
+      "cameras": {
+        "wrist": {"width": 640, "height": 480, "fps": 10},
+        "global": {"width": 640, "height": 480, "fps": 10}
+      }
+    },
+    "teleop": {
+      "type": "deeparm_teleop",
+      "id": "ps4",
+      "deadzone": 0.12,
+      "use_gripper": true
+    },
+    "processor": {
+      "control_mode": "gamepad",
+      "observation": {
+        "add_joint_velocity_to_observation": false,
+        "add_current_to_observation": false,
+        "add_ee_pose_to_observation": false,
+        "display_cameras": false
+      },
+      "image_preprocessing": {
+        "crop_params_dict": null,
+        "resize_size": [128, 128]
+      },
+      "gripper": {
+        "use_gripper": true,
+        "gripper_penalty": 0.0
+      },
+      "reset": {
+        "fixed_reset_joint_positions": [0.32, -30.61, 32.80, 18.64, 2.87, 48.99],
+        "reset_time_s": 5.0,
+        "control_time_s": 20.0,
+        "terminate_on_success": true
+      },
+      "inverse_kinematics": {
+        "urdf_path": "f:/vibe_coding/DeepArm/arm_control/urdf/URDF_armv001_a3tip.urdf",
+        "target_frame_name": "tool_tcp",
+        "end_effector_bounds": {
+          "min": [-0.55, -0.57, -0.12],
+          "max": [0.55, 0.57, 0.70]
+        },
+        "end_effector_step_sizes": {"x": 0.005, "y": 0.005, "z": 0.005}
+      },
+      "max_gripper_pos": 92.246
+    }
+  },
+  "dataset": {
+    "repo_id": "deeparm/push_cube_sim_smoke",
+    "task": "push the cube into the target area",
+    "root": null,
+    "num_episodes_to_record": 3,
+    "replay_episode": null,
+    "push_to_hub": false
+  },
+  "mode": "record",
+  "device": "cpu"
+}

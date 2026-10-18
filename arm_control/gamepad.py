@@ -34,8 +34,23 @@ DS4 在 SDL 下的标准映射（本模块默认 profile）
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
+
+# SDL 提示（进程级环境变量，**必须在任何 SDL 子系统初始化之前**设置）：
+#   * Windows 上 SDL 的 HIDAPI 后端默认关闭（走 DirectInput，而 DirectInput
+#     不支持 DS4 振动）；
+#   * 即使走 HIDAPI，SDL 2.28 也默认**不给 PS4 开振动**（开了以后每次振动都要
+#     向手柄发输出报告，SDK 选择默认关）。
+# 两者都显式打开后 `Joystick.rumble()` 才真正生效。2026-10-15 实测：不设
+# PS4_RUMBLE 时 `rumble()` 返回 False 且 SDL_GetError = 'That operation is not
+# supported'（**并非马达故障**）；设上后同一次运行里立刻返回 True。
+# 放在模块导入处设置，保证同进程内后续任何 pygame.init()/joystick.init() 都能生效。
+os.environ.setdefault("SDL_JOYSTICK_HIDAPI", "1")
+os.environ.setdefault("SDL_JOYSTICK_HIDAPI_PS4", "1")
+os.environ.setdefault("SDL_JOYSTICK_HIDAPI_PS4_RUMBLE", "1")
+os.environ.setdefault("SDL_JOYSTICK_HIDAPI_PS5_RUMBLE", "1")
 
 try:
     import pygame
@@ -300,6 +315,59 @@ class Ps4Gamepad:
     def triggers(self, st: GamepadState):
         return (normalize_trigger(st.axis(AXIS_LT), self.deadzone),
                 normalize_trigger(st.axis(AXIS_RT), self.deadzone))
+
+    # ---- 振动（触觉反馈）----
+    #: 振动采样/事件泵的间隔（s）：只为让 SDL 的计时与设备状态推进，不必太密
+    RUMBLE_PUMP_DT = 0.02
+
+    def rumble(self, low: float = 1.0, high: float = 1.0, duration_ms: int = 500) -> bool:
+        """下发振动（**非阻塞**：SDL 自己计时）。
+
+        Args:
+            low: 低频**大马达**强度 0..1（DS4 左侧那颗，震感"闷"）
+            high: 高频**小马达**强度 0..1（右侧那颗，震感"脆"）
+            duration_ms: 持续毫秒数
+
+        Returns:
+            True = SDL 接受了本次调用；False = 驱动不支持（见模块顶部 SDL 环境
+            变量说明 —— 这**不代表马达坏了**）。
+        """
+        if self._joy is None:
+            raise GamepadError("手柄未打开")
+        return bool(self._joy.rumble(float(low), float(high), int(duration_ms)))
+
+    def stop_rumble(self):
+        """立即停振（重复调用无副作用）"""
+        if self._joy is not None:
+            try:
+                self._joy.rumble(0.0, 0.0, 0)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def rumble_for(self, low: float = 1.0, high: float = 1.0, duration_ms: int = 500,
+                   cancel=None) -> None:
+        """**阻塞**振动 duration_ms 后自动停。
+
+        与 `rumble()` 的区别：这里**自己掌握结束时刻**（到点无条件 `stop_rumble`），
+        不依赖 SDL 的自动停 —— 后台线程没有事件循环，SDL 的计时未必被推进。
+
+        Args:
+            cancel: 可选 `threading.Event`；置位即提前停（用于「新的振动打断旧的」）
+        """
+        if self._joy is None:
+            raise GamepadError("手柄未打开")
+        duration_ms = max(0, int(duration_ms))
+        self.rumble(low, high, duration_ms)
+        end = time.time() + duration_ms / 1000.0
+        while time.time() < end:
+            if cancel is not None and cancel.is_set():
+                break
+            try:
+                pygame.event.pump()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(self.RUMBLE_PUMP_DT)
+        self.stop_rumble()
 
 
 def list_gamepads() -> list:

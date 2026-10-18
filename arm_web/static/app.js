@@ -247,6 +247,11 @@
       updateGpMode();
     }
     S.teaching = st.teaching || "idle";
+    // 运动权限持有者（服务端 `_motion_owner()` 派生，见 app.py「运动权限」块）。
+    // 示教 / 回放 / 抓取 / 笛卡尔 / RCM / 柔顺 互斥；前端只用它提前置灰按钮，
+    // 真正的裁决在服务端 `_take_motion` / `_require_no_owner`。
+    S.motion = st.motion || "idle";
+    updateTeachGate();
 
     // 顶部徽标
     const cb = $("connBadge");
@@ -265,8 +270,12 @@
     updateLoopHz(st.loop_count);
 
     renderJoints(st.joints || []);
+    // 仿真窗口：关节角直接吃服务端快照的 joints[].q（URDF rad），与真机/仿真同步
+    if (window.SimView && window.SimView.update) window.SimView.update(st.joints || [], !!st.connected);
     renderGripper(st.gripper || null);
+    S.replaying = !!st.replaying;
     renderRec(st.rec || null);
+    renderPlan(st.plan || null);
     updateErrors(st.errors || []);
     updateCamera(st.camera || null);
     updateTempBanner(st);
@@ -347,6 +356,10 @@
   function onTempAlarm(msg) {
     const text = msg.text || "电机温度超过阈值";
     alertLog(msg.level === "alarm" ? "warn" : "info", text);
+    // 语音播报（2026-10-15 用户要求：温度报警此前只有弹窗+日志，漏了播报）。
+    // 服务端同一时刻会通过手柄**长震**提醒 ⇒ 触觉与语音差不多同时到达。
+    // （`_check_temp_alarm` 只会推 alarm，不会推「恢复」事件，所以这里不会误播恢复。）
+    speak(text, 1.0);
     if (msg.level !== "alarm") return;
     const temps = msg.temps || {};
     // 关节名从最近一帧状态里取（后端 snap.joints[].name），不在前端硬编码一份
@@ -649,15 +662,40 @@
     return (el && el.textContent) ? el.textContent.trim() : "idle";
   }
 
+  //: 运动权限持有者的中文名（与服务端 `MOTION_NAMES` 一一对应）
+  const MOTION_CN = {
+    teach: "示教录制", replay: "回放/规划执行", grab: "视觉抓取",
+    cart: "笛卡尔模式", rcm: "定点旋转", compliant: "柔顺模式", idle: "无",
+  };
+
+  function motionOwner() { return S.motion || "idle"; }
+
+  /**
+   * 录制按钮可用性 = 「已勾选启用」且「没有别的模块占着运动权限」。
+   *
+   * 后者是 2026-10-14 失控事故的对策：**同一批关节被两个模块同时下发 = 失控**
+   * （回放线程在发目标、示教环又把 kp 压成 0，保存恢复 kp 的下一帧回放还在发点）。
+   * 服务端 `_take_motion` 会拒绝这种组合，前端这里提前把按钮置灰，避免误触。
+   *
+   * ⚠️ `owner === "teach"` 时按钮**必须保持可用**：正在录制时「停止并保存」是唯一
+   *    收尾出口，把它置灰就等于把用户锁死（与「取消勾选先停止再禁用」同一个思路）。
+   *
+   * 每帧从快照调用（`owner` 会随服务端状态变化），所以这里只算 DOM 状态、不做副作用
+   * ——「取消勾选时先停止」挪到了 change 监听里。
+   */
   function updateTeachGate() {
     const on = teachEnabled();
+    const owner = motionOwner();
+    const busy = on && owner !== "idle" && owner !== "teach";
     for (const id of TEACH_REC_BTNS) {
       const el = $(id);
-      if (el) el.disabled = !on;
+      if (el) el.disabled = !on || busy;
     }
-    if (!on && teachState() === "recording") {
-      send({ type: "record", action: "stop" });
-      alertLog("warn", "已取消「启用示教录制」：正在进行的录制已停止并保存");
+    const hint = $("teachHint");
+    if (hint) {
+      hint.textContent = busy
+        ? "运动权限被「" + (MOTION_CN[owner] || owner) + "」占用：请先停止它再示教"
+        : "运动权限：" + (MOTION_CN[owner] || owner);
     }
   }
 
@@ -1357,6 +1395,8 @@
     line.appendChild(ts);
     line.appendChild(document.createTextNode(String(msg)));
     el.appendChild(line);
+    // 告警栏是页面最上方那条**横向 + 换行**的状态栏（2026-10-15 第 7 轮：高度 ×3 后条目会折行）。
+    // 折行后新条目落在**底行**（换行往下走），所以滚的是 scrollTop（第 6 轮的单行横向滚动已不再适用）。
     el.scrollTop = el.scrollHeight;
     while (el.children.length > 300) el.removeChild(el.firstChild);
   }
@@ -1418,6 +1458,8 @@
     }
     try {
       send({ type: "estop" });
+      // 语音确认（2026-10-15 用户要求）：与手柄**短震**一起构成急停的双重反馈
+      speak("已急停", 1.0);
       alertLog("error", "已发送急停 ESTOP");
     } catch (e) {
       alertLog("error", "急停指令发送失败：" + e);
@@ -1479,6 +1521,66 @@
       item.appendChild(btn);
       box.appendChild(item);
     }
+  }
+
+  // ---------------------------------------------------------------- 运动轨迹规划
+  /**
+   * 渲染途经点列表 + 按钮可用性。
+   *
+   * 规划复用示教轨迹 schema 与回放链，所以「执行中」= 服务端快照 `replaying`
+   * （示教回放与规划执行共用同一条链），期间禁用生成/执行，避免叠加下发。
+   */
+  function renderPlan(plan) {
+    if (!plan) return;
+    const pts = plan.points || [];
+    const n = pts.length;
+    const running = !!S.replaying;
+    // 示教录制正持有运动权限 → 不能「生成并执行」（服务端 `_take_motion` 会拒绝）。
+    // ⚠️ 只禁用「执行」类按钮：「捕获当前点位」必须保持可用 ——
+    //    「拖到位置 → 捕获途经点」是既定工作流，禁了就没法录点了。
+    const teachBusy = motionOwner() === "teach";
+    $("planN").textContent = n;
+    $("planState").textContent = teachBusy ? "示教中"
+      : (running ? "执行中" : (n >= 2 ? "可规划" : "待捕获"));
+    const en = S.enabled;
+    if ($("btnPlanCapture")) $("btnPlanCapture").disabled = !en;
+    if ($("btnPlanClear")) $("btnPlanClear").disabled = n === 0 || running;
+    if ($("btnPlanBuild")) $("btnPlanBuild").disabled = n < 2 || running;
+    if ($("btnPlanRun")) $("btnPlanRun").disabled = n < 2 || !en || running || teachBusy;
+
+    const box = $("planList");
+    box.innerHTML = "";
+    if (!n) {
+      const d = document.createElement("div");
+      d.className = "empty-hint";
+      d.textContent = "暂无途经点";
+      box.appendChild(d);
+      return;
+    }
+    pts.forEach((p, i) => {
+      const item = document.createElement("div");
+      item.className = "traj-item";
+      const info = document.createElement("div");
+      info.className = "traj-info";
+      const nm = document.createElement("div");
+      nm.className = "traj-name";
+      nm.textContent = "#" + (i + 1) + (p.label ? " " + p.label : "") +
+        (p.t ? " · " + p.t : "");
+      const meta = document.createElement("div");
+      meta.className = "traj-meta";
+      meta.textContent = (p.q || []).map((v) => fmt3(v)).join(", ");
+      info.appendChild(nm);
+      info.appendChild(meta);
+      const btn = document.createElement("button");
+      btn.className = "btn btn-mini";
+      btn.type = "button";
+      btn.textContent = "删除";
+      btn.disabled = running;
+      btn.addEventListener("click", () => send({ type: "plan_delete", index: i }));
+      item.appendChild(info);
+      item.appendChild(btn);
+      box.appendChild(item);
+    });
   }
 
   // ---------------------------------------------------------------- 手柄
@@ -1905,8 +2007,16 @@
     }
 
     // ---- 示教 ----
-    // 总开关：勾选/取消都立刻重算按钮可用性（取消时会顺带停掉进行中的录制）
-    $("chkTeachEnabled").addEventListener("change", updateTeachGate);
+    // 总开关：勾选/取消都立刻重算按钮可用性；取消时若正在录制，**先停止并保存**再禁用，
+    // 否则录制会在后台继续跑、而所有能停它的按钮都变灰 → 用户被锁死。
+    $("chkTeachEnabled").addEventListener("change", () => {
+      const on = teachEnabled();
+      if (!on && teachState() === "recording") {
+        send({ type: "record", action: "stop" });
+        alertLog("warn", "已取消「启用示教录制」：正在进行的录制已停止并保存");
+      }
+      updateTeachGate();
+    });
     $("btnRecStart").addEventListener("click", () => sendRecord("start", ""));
     $("btnRecPause").addEventListener("click", () => sendRecord("pause"));
     $("btnRecResume").addEventListener("click", () => sendRecord("resume"));
@@ -1917,6 +2027,31 @@
     updateTeachGate();   // 初值：未勾选 → 录制按钮置灰
     $("btnListTraj").addEventListener("click", () => send({ type: "list_traj" }));
     $("btnReplayStop").addEventListener("click", () => send({ type: "replay_stop" }));
+
+    // ---- 运动轨迹规划：标记途经点 → 自动规划 → 执行（复用示教回放链）----
+    $("btnPlanCapture").addEventListener("click", () => {
+      send({ type: "plan_capture", label: $("planLabel").value || "" });
+      $("planLabel").value = "";
+    });
+    $("btnPlanClear").addEventListener("click", () => send({ type: "plan_clear" }));
+    $("btnPlanBuild").addEventListener("click", () => {
+      send({ type: "plan_build",
+             cruise: parseFloat($("planCruise").value) || 0.5,
+             smooth: $("chkPlanSmooth").checked,
+             accel: parseFloat($("planAccel").value) || 0,
+             jerk: parseFloat($("planJerk").value) || 0 });
+      alertLog("info", "已请求生成规划轨迹（只保存，不运动）");
+    });
+    $("btnPlanRun").addEventListener("click", () => {
+      send({ type: "plan_run",
+             cruise: parseFloat($("planCruise").value) || 0.5,
+             smooth: $("chkPlanSmooth").checked,
+             accel: parseFloat($("planAccel").value) || 0,
+             jerk: parseFloat($("planJerk").value) || 0,
+             speed: parseFloat($("planSpeed").value) || 1.0, loop: 1 });
+      alertLog("info", "已请求生成并执行规划轨迹");
+    });
+    $("btnPlanStop").addEventListener("click", () => send({ type: "replay_stop" }));
 
     // ---- 手柄 ----
     // 定点旋转（RCM）开关：点击只发请求，回显以服务端快照 rcm_mode 为准

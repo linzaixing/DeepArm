@@ -1,0 +1,114 @@
+{
+  "env": {
+    "type": "gym_manipulator",
+    "name": "real_robot",
+    "fps": 10,
+    "features": {
+      "observation.state": {"type": "STATE", "shape": [6]},
+      "observation.images.wrist": {"type": "VISUAL", "shape": [128, 128, 3]},
+      "observation.images.global": {"type": "VISUAL", "shape": [128, 128, 3]},
+      "action": {"type": "ACTION", "shape": [4]}
+    },
+    "features_map": {
+      "observation.state": "observation.state",
+      "observation.images.wrist": "observation.images.wrist",
+      "observation.images.global": "observation.images.global",
+      "action": "action"
+    },
+    "robot": {
+      "type": "deeparm",
+      "id": "deeparm",
+      "backend": "ws",
+      "enable_on_connect": true,
+      "ws_url": "ws://127.0.0.1:8010/ws",
+      "cam_url": "http://127.0.0.1:8010/api/camera/snapshot",
+      "image_size": [128, 128],
+      "max_delta": 0.02,
+      "kp": 20.0,
+      "kd": 1.0,
+      "window": 0.6,
+      "state_timeout": 1.0,
+      "cameras": {
+        "wrist": {"width": 640, "height": 480, "fps": 10},
+        "global": {"width": 640, "height": 480, "fps": 10}
+      }
+    },
+    "teleop": {
+      "type": "deeparm_teleop",
+      "id": "ps4",
+      "deadzone": 0.12,
+      "use_gripper": true
+    },
+    "processor": {
+      "control_mode": "gamepad",
+      "observation": {
+        "add_joint_velocity_to_observation": false,
+        "add_current_to_observation": false,
+        "add_ee_pose_to_observation": false,
+        "display_cameras": false
+      },
+      "image_preprocessing": {
+        "crop_params_dict": null,
+        "resize_size": [128, 128]
+      },
+      "gripper": {
+        "use_gripper": true,
+        "gripper_penalty": 0.0
+      },
+      "reset": {
+        "fixed_reset_joint_positions": [-2.03, 69.48, -51.37, 8.10, -15.98, 92.25],
+        "reset_time_s": 5.0,
+        "control_time_s": 20.0,
+        "terminate_on_success": true
+      },
+      "inverse_kinematics": {
+        "urdf_path": "f:/vibe_coding/DeepArm/arm_control/urdf/URDF_armv001_a3tip.urdf",
+        "target_frame_name": "tool_tcp",
+        "end_effector_bounds": {
+          "min": [-0.15, -0.08, 0.10],
+          "max": [0.15, 0.22, 0.31]
+        },
+        "end_effector_step_sizes": {"x": 0.005, "y": 0.005, "z": 0.005}
+      },
+      "reward_classifier": {
+        "pretrained_path": null,
+        "success_threshold": 0.5,
+        "success_reward": 1.0
+      },
+      "max_gripper_pos": 92.246
+    }
+  },
+  "policy": {
+    "type": "gaussian_actor",
+    "device": "cuda",
+    "storage_device": "cpu",
+    "push_to_hub": false,
+    "vision_encoder_name": "lerobot/resnet10",
+    "freeze_vision_encoder": true,
+    "num_discrete_actions": 1,
+    "online_steps": 100000,
+    "online_buffer_capacity": 100000,
+    "offline_buffer_capacity": 100000,
+    "online_step_before_learning": 100,
+    "input_features": {
+      "observation.state": {"type": "STATE", "shape": [6]},
+      "observation.images.wrist": {"type": "VISUAL", "shape": [3, 128, 128]},
+      "observation.images.global": {"type": "VISUAL", "shape": [3, 128, 128]}
+    },
+    "output_features": {
+      "action": {"type": "ACTION", "shape": [4]}
+    }
+  },
+  "algorithm": {
+    "type": "sac"
+  },
+  "dataset": {
+    "repo_id": "deeparm/push_cube_real",
+    "root": null
+  },
+  "mixer": "online_offline",
+  "online_ratio": 0.5,
+  "batch_size": 4,
+  "output_dir": "outputs/train/hil_serl_deeparm_train",
+  "job_name": "deeparm_hilserl_train"
+}

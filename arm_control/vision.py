@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from collections import deque
 
 try:
     import cv2
@@ -278,6 +279,299 @@ def solve_step(J, e, lam=0.05, max_dq=0.05, max_px=40.0, ids=None):
 
 
 # ---------------------------------------------------------------------------
+# 置信度 / 异常恢复 / 结果确认（对照报告 E07「视觉系统」）
+# ---------------------------------------------------------------------------
+#: 置信度 ≥ 该值才算「高」——首次锁定（acquire）必须达到它
+DEFAULT_CONF_HIGH = 0.65
+#: 已锁定之后，置信度 ≥ 该值即维持跟踪（滞回下限，防止边界抖动丢锁）
+DEFAULT_CONF_LOW = 0.40
+#: 连续丢帧不超过该数仍视为「跟踪中」（抖动容忍）
+DEFAULT_MISS_TOLERANCE = 3
+#: 连续丢帧达到该数 → 转入「搜索」态（调用方应发起重搜动作）
+DEFAULT_SEARCH_AFTER = 6
+#: 抓取确认：目标质心位移超过该像素数判为「被推走 / 未夹住」
+DEFAULT_MOVE_PX = 25.0
+#: 抓取确认：目标可见面积萎缩到该比例以下视为「被夹住遮挡」
+DEFAULT_SHRINK_RATIO = 0.5
+
+
+def sharpness(frame_bgr):
+    """
+    图像清晰度（Laplacian 方差）—— 模糊/失焦时急剧下降。
+
+    用途：把「决策置信度」与「成像质量」绑在一起 —— 画面糊了，
+    阈值检测的边界位置本身就不可信，应当降级而不是硬着头皮伺服。
+
+    ⚠️ 该值**没有绝对物理量纲**，只能做**相对**比较（同一相机同一场景下，
+    清晰帧应显著高于模糊帧）。跨相机/跨分辨率不可直接比较。
+    """
+    if not CV2_AVAILABLE or frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return 0.0
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+def blob_confidence(det, frame_shape, min_area=DEFAULT_MIN_AREA, border_px=4,
+                    sat_area_mult=8.0, high=DEFAULT_CONF_HIGH,
+                    low=DEFAULT_CONF_LOW):
+    """
+    给单帧检测结果打一个 0..1 的**置信度分数**，并归入 `high/mid/low/none` 等级。
+
+    分数 = 0.5·面积分 + 0.3·填充率 + 0.2·(1−贴边惩罚)：
+      * 面积分：`min(1, area / (min_area·sat_area_mult))` —— 目标太小 = 质心噪声大
+      * 填充率：`area / bbox面积` —— 越低说明轮廓越破碎（遮挡/多物体粘连）
+      * 贴边：bbox 触到画面边界 `border_px` 以内 —— 目标可能被裁，质心会偏
+
+    ⚠️ 任何一项缺陷（贴边 / 面积过小 / 填充率低）都会把等级**封顶到 mid**，
+    即使总分很高也不给 `high`：缺陷是结构性的，不是靠总分能摊平的。
+
+    Returns:
+        `{score, level, parts, reason}`；`level ∈ {"high","mid","low","none"}`，
+        `reason` 为缺陷描述（无缺陷时为空串）。
+    """
+    if not det or not det.get("found"):
+        return {"score": 0.0, "level": "none", "parts": {}, "reason": "未检出"}
+    h, w = int(frame_shape[0]), int(frame_shape[1])
+    area = float(det.get("area") or 0.0)
+    x, y, bw, bh = det.get("bbox") or (0, 0, 0, 0)
+
+    area_score = min(1.0, area / max(1.0, float(min_area) * float(sat_area_mult)))
+    bbox_area = float(max(1, int(bw) * int(bh)))
+    fill = min(1.0, area / bbox_area)
+    touch = bool(x <= border_px or y <= border_px
+                 or (x + bw) >= (w - border_px) or (y + bh) >= (h - border_px))
+    border_pen = 1.0 if touch else 0.0
+
+    score = 0.5 * area_score + 0.3 * fill + 0.2 * (1.0 - border_pen)
+    defects = []
+    if touch:
+        defects.append("贴边")
+    if area_score < 0.3:
+        defects.append("面积过小")
+    if fill < 0.4:
+        defects.append("填充率低")
+
+    if defects:
+        level = "low" if score <= low else "mid"
+    elif score >= high:
+        level = "high"
+    elif score <= low:
+        level = "low"
+    else:
+        level = "mid"
+    return {"score": round(score, 4), "level": level,
+            "parts": {"area": round(area_score, 4), "fill": round(fill, 4),
+                      "border": border_pen},
+            "reason": "、".join(defects)}
+
+
+class DetectionTracker:
+    """
+    滑窗跟踪器 —— 用**滞回**（acquire 需 high、维持只需 low）滤掉检测抖动。
+
+    为什么需要滞回：单帧检测在阈值边界会「有/无」闪烁。若直接拿单帧结果驱动
+    伺服，机械臂会跟着噪声抖。滞回把「首次锁定」和「维持锁定」的门槛分开：
+    锁定要连中 `min_hits` 帧高置信度；一旦锁定，只要置信度不低于 `low` 就维持。
+
+    Args:
+        window:    滑窗长度（帧）
+        high/low:  高/低置信度阈值
+        min_hits:  滑窗内至少累积多少「好帧」才首次锁定
+    """
+
+    def __init__(self, window=5, high=DEFAULT_CONF_HIGH, low=DEFAULT_CONF_LOW,
+                 min_hits=2):
+        self.window = max(1, int(window))
+        self.high = float(high)
+        self.low = float(low)
+        self.min_hits = max(1, int(min_hits))
+        self._win = deque(maxlen=self.window)
+        self.tracked = False
+        self.confirmed = 0
+        self.dropped = 0
+        self.last = None
+
+    def update(self, item):
+        """
+        喂入一帧结果。`item` 为 `{"found": bool, "conf": 0..1}`（或含 `score` 键）。
+
+        Returns:
+            `{tracked, hits, window, good, acquired, lost}`
+        """
+        item = item or {}
+        found = bool(item.get("found"))
+        conf = float(item.get("conf", item.get("score", 0.0)) or 0.0)
+        # 已锁定时门槛放宽到 low（滞回）
+        good = bool(found and conf >= (self.low if self.tracked else self.high))
+        self._win.append(good)
+        hits = int(sum(self._win))
+        was = self.tracked
+        if not self.tracked and hits >= self.min_hits:
+            self.tracked = True
+        elif self.tracked and hits == 0:
+            self.tracked = False
+        if good:
+            self.confirmed += 1
+        else:
+            self.dropped += 1
+        self.last = item
+        return {"tracked": self.tracked, "hits": hits, "window": len(self._win),
+                "good": good, "acquired": (self.tracked and not was),
+                "lost": (was and not self.tracked)}
+
+    def reset(self):
+        self._win.clear()
+        self.tracked = False
+        self.confirmed = 0
+        self.dropped = 0
+        self.last = None
+
+
+class RecoveryMonitor:
+    """
+    目标「丢失 → 重搜 → 恢复」状态机（对照 E07 的「异常恢复」）。
+
+    状态：
+      * `tracking`   —— 目标在视野内（偶发丢帧在 `miss_tolerance` 内也仍算跟踪）
+      * `lost`       —— 连续丢帧已超容忍，但还没到重搜阈值
+      * `searching`  —— 连续丢帧达到 `search_after`，**调用方应发起重搜动作**
+
+    `recovered` 是**一次性脉冲**：只在「重新出现的那一帧」为 True，
+    之后回到常态 False —— 便于调用方「恢复即记一次」而不必自己沿沿检测。
+    """
+
+    def __init__(self, miss_tolerance=DEFAULT_MISS_TOLERANCE,
+                 search_after=DEFAULT_SEARCH_AFTER):
+        self.miss_tolerance = int(miss_tolerance)
+        self.search_after = int(search_after)
+        self.misses = 0
+        self.state = "tracking"
+        self.recoveries = 0
+
+    def update(self, found):
+        found = bool(found)
+        prev = self.state
+        recovered = False
+        if found:
+            recovered = (prev != "tracking")
+            self.misses = 0
+            self.state = "tracking"
+            if recovered:
+                self.recoveries += 1
+        else:
+            self.misses += 1
+            if self.misses >= self.search_after:
+                self.state = "searching"
+            elif self.misses >= self.miss_tolerance:
+                self.state = "lost"
+            else:
+                self.state = "tracking"
+        return {"state": self.state, "prev": prev, "misses": self.misses,
+                "should_search": (self.state == "searching"),
+                "recovered": recovered}
+
+    def reset(self):
+        self.misses = 0
+        self.state = "tracking"
+        self.recoveries = 0
+
+
+def grasp_result(visible_before, visible_after, gripper_closed, moved_px=0.0,
+                 area_before=None, area_after=None, move_px_thresh=DEFAULT_MOVE_PX,
+                 shrink_ratio=DEFAULT_SHRINK_RATIO):
+    """
+    从「夹爪闭合前后目标是否还在 / 有没有被推动 / 面积是否被遮挡」推断抓取结果。
+
+    Returns:
+        `{result, reason, detail}`；`result ∈ {"held","pushed","failed",
+        "not_closed","unknown"}`：
+          * `unknown`   —— 抓前就没看到目标，无法判定（**不能当成成功**）
+          * `not_closed`—— 夹爪没闭合，未真正尝试
+          * `held`      —— 抓后目标消失 **或** 可见面积萎缩过半（被夹爪/工件遮挡）⇒ 疑似夹住
+          * `pushed`    —— 抓后目标仍在且质心位移 ≥ 阈值 ⇒ 被推走，没夹住
+          * `failed`    —— 抓后目标原地不动 ⇒ 没夹住
+    """
+    if not visible_before:
+        return {"result": "unknown", "reason": "抓前未检出目标", "detail": {}}
+    if not gripper_closed:
+        return {"result": "not_closed", "reason": "夹爪未闭合", "detail": {}}
+    shrank = bool(area_before and area_after is not None
+                  and float(area_after) <= float(shrink_ratio) * float(area_before))
+    detail = {"moved_px": round(float(moved_px), 2),
+              "area_before": area_before, "area_after": area_after,
+              "shrank": shrank}
+    if not visible_after:
+        return {"result": "held", "reason": "抓后目标消失（被夹住/移出视野）",
+                "detail": detail}
+    if shrank:
+        return {"result": "held", "reason": "抓后目标面积萎缩过半（被遮挡）",
+                "detail": detail}
+    if float(moved_px) >= float(move_px_thresh):
+        return {"result": "pushed", "reason": "抓后目标被推离（位移超阈值）",
+                "detail": detail}
+    return {"result": "failed", "reason": "抓后目标原地未动", "detail": detail}
+
+
+class GraspConfirmer:
+    """
+    抓取结果**复核器** —— 要求连续 `need` 次观测**一致**才给出结论。
+
+    为什么需要：单帧的 `grasp_result` 受遮挡/抖动影响大，一次判定可能误报。
+    要求「连续 N 次同结论」把偶发误判挡在门外；若连续 N 次互相矛盾，
+    则结论为 `None`（**分歧即不确认**，交由调用方重试或人工介入）。
+    """
+
+    def __init__(self, need=2):
+        self.need = max(1, int(need))
+        self._seq = []
+        self._verdict = None
+
+    def observe(self, result):
+        """喂入一次 `grasp_result` 输出（dict 或纯字符串）。返回当前结论（可能 None）"""
+        r = result.get("result") if isinstance(result, dict) else str(result)
+        self._seq.append(r)
+        if len(self._seq) >= self.need:
+            self._seq = self._seq[-self.need:]
+            self._verdict = self._seq[-1] if len(set(self._seq)) == 1 else None
+        return self._verdict
+
+    def verdict(self):
+        """当前结论；未满足连续一致要求时为 None"""
+        return self._verdict
+
+    def reset(self):
+        self._seq = []
+        self._verdict = None
+
+
+def evaluate(frame_bgr, hsv_range, target=None, min_area=DEFAULT_MIN_AREA,
+             morph_ksize=DEFAULT_MORPH_KSIZE, tracker=None, recovery=None,
+             conf_high=DEFAULT_CONF_HIGH, conf_low=DEFAULT_CONF_LOW):
+    """
+    单帧「检测 + 置信度 + 跟踪 + 恢复状态」汇总（纯函数；tracker/recovery 由调用方持有）。
+
+    Returns:
+        `{det, conf, sharp, err, ok, track?, recovery?}`。`err`/`ok` 仅在给了
+        `target` 时非 None；`track`/`recovery` 仅在传了对应对象时出现。
+    """
+    det = detect_target(frame_bgr, hsv_range, min_area=min_area,
+                        morph_ksize=morph_ksize)
+    shape = frame_bgr.shape[:2] if frame_bgr is not None else (0, 0)
+    conf = blob_confidence(det, shape, min_area=min_area,
+                           high=conf_high, low=conf_low)
+    e = pixel_error(det, target) if target is not None else None
+    ok = converged(det, target)[0] if target is not None else None
+    out = {"det": det, "conf": conf, "sharp": round(sharpness(frame_bgr), 2),
+           "err": e, "ok": ok}
+    if tracker is not None:
+        out["track"] = tracker.update({"found": det["found"],
+                                       "conf": conf["score"]})
+    if recovery is not None:
+        out["recovery"] = recovery.update(det["found"])
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 叠加绘制（调试 / MJPEG 叠加用）
 # ---------------------------------------------------------------------------
 def draw_overlay(frame, det, target=None, tol_px=8.0, color=(0, 255, 0)):
@@ -476,6 +770,136 @@ def selftest():
             ok_cnt += 1
     check("20 组随机初值在线性模型下 100% 收敛（|<8px|）",
           ok_cnt == 20, "{} / 20，最差残差 {:.2f}px".format(ok_cnt, worst))
+
+    # ---- E07：清晰度 / 置信度分级 ----
+    sharp = _synth_frame(cx=400, cy=300, size=120, color_bgr=(0, 0, 255))
+    blur = cv2.GaussianBlur(sharp, (21, 21), 0)
+    check("清晰帧的 Laplacian 方差显著高于模糊帧",
+          sharpness(sharp) > sharpness(blur) and sharpness(blur) >= 0,
+          (round(sharpness(sharp), 2), round(sharpness(blur), 2)))
+    check("空帧清晰度为 0（不做无意义计算）", sharpness(None) == 0.0)
+
+    det_h = detect_target(sharp, COLOR_PRESETS["red"])
+    conf_h = blob_confidence(det_h, sharp.shape[:2])
+    check("居中大目标的置信度为 high（无缺陷）",
+          conf_h["level"] == "high" and conf_h["score"] >= DEFAULT_CONF_HIGH
+          and conf_h["reason"] == "", conf_h)
+
+    edge = _synth_frame(cx=60, cy=300, size=120, color_bgr=(0, 0, 255))
+    conf_e = blob_confidence(detect_target(edge, COLOR_PRESETS["red"]),
+                             edge.shape[:2])
+    check("贴边目标被降级（贴边惩罚置起、等级不为 high）",
+          conf_e["parts"].get("border") == 1.0 and "贴边" in conf_e["reason"]
+          and conf_e["level"] != "high", conf_e)
+
+    # L 形轮廓：bbox 很大但实际填充很少 → 填充率低（真实轮廓，非构造）
+    frag = np.full((480, 640, 3), 40, np.uint8)
+    frag[100:106, 100:160] = (0, 0, 255)
+    frag[100:160, 100:106] = (0, 0, 255)
+    det_f = detect_target(frag, COLOR_PRESETS["red"], morph_ksize=1)
+    conf_f = blob_confidence(det_f, frag.shape[:2])
+    check("破碎轮廓（L 形）被判「填充率低」",
+          det_f["found"] and "填充率低" in conf_f["reason"]
+          and conf_f["level"] != "high", conf_f)
+
+    det_low = {"found": True, "area": 300.0, "bbox": (100, 100, 70, 70),
+               "cx": 135.0, "cy": 135.0, "mask": None}
+    conf_low = blob_confidence(det_low, (480, 640))
+    check("面积过小 + 填充率低 → 置信度 low",
+          conf_low["level"] == "low" and "面积过小" in conf_low["reason"]
+          and "填充率低" in conf_low["reason"], conf_low)
+
+    check("未检出时置信度为 none / 分数 0",
+          blob_confidence(d0, empty.shape[:2])["level"] == "none"
+          and blob_confidence(d0, empty.shape[:2])["score"] == 0.0)
+
+    # ---- E07：跟踪滞回（acquire 需 high、维持只需 low） ----
+    tk = DetectionTracker(window=5, min_hits=2)
+    r1 = tk.update({"found": True, "conf": 0.9})
+    r2 = tk.update({"found": True, "conf": 0.9})
+    check("连续 2 帧高置信度才首次锁定（acquire）",
+          not r1["tracked"] and r2["tracked"] and r2["acquired"], (r1, r2))
+    r3 = tk.update({"found": True, "conf": 0.5})
+    check("已锁定后中等置信度（≥low）仍维持跟踪（滞回）",
+          r3["tracked"] and r3["good"], r3)
+
+    tk2 = DetectionTracker(window=5, min_hits=2)
+    for _ in range(4):
+        r4 = tk2.update({"found": True, "conf": 0.5})
+    check("未锁定时中等置信度无法 acquire（必须达 high）",
+          not tk2.tracked and not r4["good"], r4)
+
+    lost_ev = None
+    for _ in range(5):
+        lost_ev = tk.update({"found": False, "conf": 0.0})
+    check("滑窗内全丢 → 掉锁（hits=0、lost 标志置起）",
+          (not tk.tracked) and lost_ev["hits"] == 0 and lost_ev["lost"], lost_ev)
+
+    # ---- E07：丢失 → 重搜 → 恢复 状态机 ----
+    rec = RecoveryMonitor(miss_tolerance=3, search_after=6)
+    rec.update(True)
+    s1 = rec.update(False)
+    check("丢帧在容忍范围内仍为 tracking",
+          s1["state"] == "tracking" and s1["misses"] == 1, s1)
+    for _ in range(2):
+        s1 = rec.update(False)
+    check("连续丢帧达容忍上限 → lost",
+          s1["state"] == "lost" and s1["misses"] == 3, s1)
+    for _ in range(3):
+        s1 = rec.update(False)
+    check("连续丢帧达 search_after → searching 且应发起重搜",
+          s1["state"] == "searching" and s1["should_search"]
+          and s1["misses"] == 6, s1)
+    s2 = rec.update(True)
+    s3 = rec.update(True)
+    check("重新出现 → 一次性 recovered 脉冲并计数",
+          s2["recovered"] and s2["state"] == "tracking"
+          and not s3["recovered"] and rec.recoveries == 1, (s2, s3))
+
+    # ---- E07：抓取结果确认 ----
+    check("抓前未检出 → unknown（不能当成功）",
+          grasp_result(False, False, True)["result"] == "unknown")
+    check("夹爪未闭合 → not_closed",
+          grasp_result(True, True, False)["result"] == "not_closed")
+    check("抓后目标消失 → held",
+          grasp_result(True, False, True)["result"] == "held")
+    check("抓后面积萎缩过半 → held（被遮挡）",
+          grasp_result(True, True, True, moved_px=2, area_before=10000,
+                       area_after=3000)["result"] == "held")
+    check("抓后目标位移超阈值 → pushed（被推走，未夹住）",
+          grasp_result(True, True, True, moved_px=60, area_before=10000,
+                       area_after=9500)["result"] == "pushed")
+    check("抓后目标原地未动 → failed",
+          grasp_result(True, True, True, moved_px=3, area_before=10000,
+                       area_after=9000)["result"] == "failed")
+
+    gc = GraspConfirmer(need=2)
+    v1 = gc.observe(grasp_result(True, False, True))
+    v2 = gc.observe(grasp_result(True, False, True))
+    check("连续 2 次一致 → 结论确认",
+          v1 is None and v2 == "held" and gc.verdict() == "held", (v1, v2))
+    v3 = gc.observe(grasp_result(True, True, True, moved_px=60,
+                                 area_before=1, area_after=1))
+    check("相邻结论矛盾 → 不确认（verdict=None）",
+          v3 is None and gc.verdict() is None, v3)
+    gc.reset()
+    check("reset 清空结论", gc.verdict() is None)
+
+    # ---- E07：单帧汇总 ----
+    tk3, rec3 = DetectionTracker(), RecoveryMonitor()
+    ev = evaluate(sharp, COLOR_PRESETS["red"], target=(400.0, 300.0),
+                  tracker=tk3, recovery=rec3)
+    check("evaluate 汇总含 det/conf/sharp/err/ok/track/recovery",
+          all(k in ev for k in ("det", "conf", "sharp", "err", "ok",
+                                "track", "recovery"))
+          and ev["det"]["found"] and ev["conf"]["level"] == "high"
+          and ev["err"] is not None,
+          {k: ev[k] for k in ("conf", "err", "ok", "sharp")})
+    ev2 = evaluate(empty, COLOR_PRESETS["red"], target=(320.0, 240.0),
+                   tracker=tk3, recovery=rec3)
+    check("evaluate 未检出时 conf=none、err=None、recovery 计丢帧",
+          ev2["conf"]["level"] == "none" and ev2["err"] is None
+          and ev2["recovery"]["misses"] == 1, ev2["recovery"])
 
     # ---- 叠加绘制 ----
     d1 = detect_target(frame, COLOR_PRESETS["red"])

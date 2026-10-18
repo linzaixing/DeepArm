@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot_robot_deeparm"
+version = "0.1.0"
+description = "LeRobot adapter for the DeepArm 6-axis arm (HIL-SERL: Cartesian delta actions + IK, joint targets in URDF degrees)"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+  # 仅 WS 客户端需要；lerobot 由使用方在 lerobot312 环境里提供
+  "websockets>=12.0",
+]
+
+[project.entry-points."lerobot.robots"]
+# 值是**模块路径**（import 时触发 @RobotConfig.register_subclass("deeparm")），
+# 与 LeRobot BYOH 约定一致；从源码树直接跑（未安装）时可改用环境变量
+# LEROBOT_THIRD_PARTY_MODULES=lerobot_robot_deeparm.deeparm
+deeparm = "lerobot_robot_deeparm.deeparm"
+
+[tool.setuptools.packages.find]
+include = ["lerobot_robot_deeparm*"]

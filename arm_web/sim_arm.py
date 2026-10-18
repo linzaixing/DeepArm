@@ -172,6 +172,15 @@ class SimArm:
         with self._lock:
             self._gains[mid] = (float(kp), float(kd))
 
+    def get_gains(self, mid=None):
+        """读取当前增益（与 `set_gains` 成对）。与真机 `Arm.get_gains` 同签名 ——
+        示教/回放黑匣子要同时落盘 meas/last/tgt 与 kp/kd 才能复盘「恢复 kp 那一帧」
+        的误差来源，仿真后端不能缺这一环。"""
+        with self._lock:
+            if mid is None:
+                return dict(self._gains)
+            return self._gains.get(int(mid))
+
     def set_torque_provider(self, provider):
         self._torque_provider = provider
 

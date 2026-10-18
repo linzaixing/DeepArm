@@ -75,7 +75,7 @@ from arm_control.protocol import (
     max_torque_of,
 )
 from arm_control.safety import JointLimit
-from arm_control.teaching import TeachError, resample_trajectory
+from arm_control.teaching import TeachError, plan_trajectory, resample_trajectory
 from arm_control.transport import (
     ATTransport,
     find_at_port,
@@ -101,6 +101,12 @@ if CV2_AVAILABLE:  # pragma: no cover - 取决于环境
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 TRAJ_DIR = Path(__file__).resolve().parent / "trajectories"
+
+#: URDF 模型与 mesh 资源目录（`arm_control/urdf`，内含 `URDF_armv001_a3tip.urdf`
+#: 与 `meshes/*.stl`）。网页仿真窗口在前端解析这份 URDF 做正运动学渲染，
+#: 所以后端把整个目录只读挂到 `/urdf`（URDF 里的 `meshes/xxx.stl` 用相对路径，
+#: 挂载点下自然解析为 `/urdf/meshes/xxx.stl`）。
+URDF_DIR = Path(__file__).resolve().parent.parent / "arm_control" / "urdf"
 
 #: 本机已辨识好的 sign/m0/scale（`sign_identify --solve --out` 的产物）。
 #: 真机连接时客户端没给映射路径就回退到它 —— 否则 `_mapping` 退化成占位值
@@ -228,11 +234,31 @@ CART_ENTRY_HOME_GIVEUP = 0.25
 #: 10 mrad 给抖动，门禁的容差语义不受影响。
 CART_WIDEN_EXTRA = 0.01
 
+#: 把「实测机械全行程」换算成 URDF q 空间软限位时，两侧各内缩的安全余量（rad）。
+#:
+#: 为什么 IK 求解器的软限位要用**实测全行程**（`ARM_MOTOR_LIMITS`），而不是那张
+#: 保守表 `ARM_SOFT_LIMITS`：那张表按「URDF ∩ config.yaml − 0.1」生成、自述为
+#: 「调试期保守初值，真机核实机械限位后应以实测为准」，并以「零点已标定」为前提。
+#: 本臂 2026-10-12 换真实几何 + 重辨识 m0 后，它与实测全行程在 q 空间**两侧都对不上**：
+#:   * 比实测**更紧**的一侧：ID2 上限 0.70（实测 1.216）、ID3 下限 −0.40（实测 −0.978）、
+#:     ID5 ±1.20（实测 ±1.45/1.55）—— 把明明可达的位形用「保护锁」挡住；
+#:   * 比实测**更松**的一侧：ID1 下限 −3.04（实测 −2.744）、ID4 上限 2.30（实测 2.075）
+#:     —— 让逆解把目标规划到真机到不了的地方，限幅器一夹就变成「目标超前实测」的迟滞。
+#: 这正是 2026-10-13 用户反馈的「有些位置明明可以到达但有保护锁到不了 / 动作和意图
+#: 不很匹配」。改用「实测全行程 − 0.1」（沿用本工程 `joint_limit_margin` 的约定）后，
+#: 求解器软限位与真机限幅器（`build_measured_limits`，同一张 `ARM_MOTOR_LIMITS`）
+#: 边界**完全一致**，量纲同源，不再互相打架。
+CART_SOFT_MARGIN = 0.10
+
 #: 笛卡尔黑匣子的环形缓冲长度（帧）。前端 20 Hz 下发 ⇒ 600 帧 ≈ 最近 30 s，
 #: 足够覆盖一次事故的完整过程（2026-09-29 那次因为一个量都没记，事后无法复盘）。
 CART_BB_FRAMES = 600
 #: 黑匣子落盘目录
 CART_BB_DIR = Path(__file__).resolve().parent / "logs"
+#: 回放黑匣子的环形缓冲长度（帧）。回放 100 Hz 迭代 ⇒ 600 帧 ≈ 6 s 轨迹，
+#: 覆盖一次「生成并执行」的起播接入段（2026-10-14 两次失控都发生在这段，
+#: 而回放模式此前**完全不落盘**，事后无法复盘）。
+REPLAY_BB_FRAMES = 600
 
 # ---- 电机温度报警（用户 2026-09-28 要求：>60 ℃ 自动弹窗）----
 #: 报警阈值（℃）：任一电机（含夹爪 ID6）温度达到它就**主动推一条弹窗事件**。
@@ -244,6 +270,13 @@ TEMP_ALARM_C = 60.0
 TEMP_CLEAR_C = 55.0
 #: 温度巡检周期（s）：温度是慢变量，1 Hz 足够，不必跟着 100 Hz 控制环跑
 TEMP_CHECK_PERIOD = 1.0
+
+# ---- 手柄振动提醒（用户 2026-10-15 要求：温度报警长震、急停短震）----
+#: 温度**超过**阈值时的手柄振动时长（ms）—— 用户要「时间比较长的一次振动」，
+#: 定长 5 s：不随温度是否恢复而延长，避免长时间高温把手柄电量耗尽。
+TEMP_RUMBLE_MS = 5000
+#: 急停时的手柄振动时长（ms）—— 用户要「短促一次」，0.4 s 强震足够被感知又不误事。
+ESTOP_RUMBLE_MS = 400
 
 # ---- 真机连接探测的韧性参数（2026-10-08 实测新增）----
 #: 打开串口后**先握手**的重试次数 / 单次等待（s）。
@@ -426,6 +459,39 @@ def build_measured_limits(ids=None) -> list:
     return out
 
 
+def cart_soft_limits_from_motor(sign: dict, m0: dict,
+                               margin: float = CART_SOFT_MARGIN) -> dict:
+    """
+    把**实测机械全行程**（电机读数空间的 `ARM_MOTOR_LIMITS`）换算成 URDF q 空间软限位表，
+    供 `CartesianSolver(soft_limits=...)` 使用，两侧各内缩 `margin`。
+
+    换算与 `_motor_to_q` 同一约定：`q = sign×(m − m0)`。这样求解器软限位与真机限幅器
+    （`build_measured_limits`，同一张 `ARM_MOTOR_LIMITS`）**边界一致、量纲同源**，
+    不再出现「求解器能规划到、真机到不了」或反之的互相打架（见 `CART_SOFT_MARGIN` 注释）。
+
+    夹爪 ID6 不参与逆解（`IK_JOINT_IDS` 只含 ID1~ID5），缺 sign/m0 的关节跳过。
+    """
+    out = {}
+    for mid, span in ARM_MOTOR_LIMITS.items():
+        mid = int(mid)
+        if mid == GRIPPER_ID:
+            continue
+        # 键兼容 int / str（`load_mapping` 已转 int，但直接读 JSON 时是 str）——
+        # 与 `zero_calib.py` 的 `sign.get(int(mid), sign.get(str(mid)))` 同一写法。
+        s = sign.get(mid, sign.get(str(mid)))
+        z = m0.get(mid, m0.get(str(mid)))
+        if s is None or z is None:
+            continue
+        s = float(s)
+        qa = s * (float(span[0]) - float(z))
+        qb = s * (float(span[1]) - float(z))
+        lo, hi = (qa, qb) if qa <= qb else (qb, qa)
+        if hi - lo > 2.0 * margin:      # 行程太窄时不内缩，避免把区间缩成空
+            lo, hi = lo + margin, hi - margin
+        out[mid] = (lo, hi)
+    return out
+
+
 def placeholder_jpeg(msg: str = "") -> bytes:
     """无相机时生成的占位帧（纯 ASCII，OpenCV 不支持中文绘制）"""
     if not CV2_AVAILABLE:
@@ -438,6 +504,63 @@ def placeholder_jpeg(msg: str = "") -> bytes:
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 80, 80), 1, cv2.LINE_AA)
     ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
     return buf.tobytes() if ok else b""
+
+
+# --------------------------------------------------------------------------
+# 手柄振动提醒
+# --------------------------------------------------------------------------
+class _GamepadRumble:
+    """温度报警 / 急停时的手柄振动（由**服务端**通过 pygame/SDL 直接驱动手柄）。
+
+    ⚠️ 为什么放在服务端而不是网页前端：Chrome 的 Gamepad Haptic API 依赖
+       `navigator.getGamepads()` 暴露手柄，而本机这台 PS4 手柄（非 XInput 设备）
+       在 Windows 上**根本不出现在该列表里**（2026-10-15 实测 `pads` 为空），
+       所以前端路线走不通；改用 pygame/SDL（`arm_control.gamepad.Ps4Gamepad`）
+       直接驱动 —— 已在同一手柄上实测振动可用。
+
+    ⚠️ **只做提醒，绝不参与控制**：手柄没插 / 没装 pygame / 被别的进程独占时
+       静默降级（只打印一次提示），报警与急停逻辑本身不受任何影响。
+    """
+
+    def __init__(self):
+        self._pad = None
+        self._cancel = threading.Event()
+        self._warned = False
+
+    def _ensure(self):
+        """惰性打开手柄（首次使用时才 import pygame 并打开设备）"""
+        if self._pad is not None:
+            return self._pad
+        try:
+            from arm_control.gamepad import Ps4Gamepad
+            pad = Ps4Gamepad()
+            pad.open()
+        except Exception as exc:  # noqa: BLE001
+            if not self._warned:
+                self._warned = True
+                print("[振动] 手柄不可用，本次会话关闭振动提醒：{}".format(exc))
+            return None
+        self._pad = pad
+        print("[振动] 手柄已就绪：{}".format(pad.name))
+        return pad
+
+    def play(self, low: float, high: float, duration_ms: int) -> bool:
+        """非阻塞地振动 duration_ms；会**打断**上一次尚未结束的振动。"""
+        pad = self._ensure()
+        if pad is None:
+            return False
+        self._cancel.set()                      # 停掉上一次
+        cancel = threading.Event()
+        self._cancel = cancel
+        threading.Thread(target=self._run, args=(pad, low, high, duration_ms, cancel),
+                         name="gp-rumble", daemon=True).start()
+        return True
+
+    def _run(self, pad, low, high, duration_ms, cancel):
+        try:
+            pad.rumble_for(low, high, duration_ms, cancel=cancel)
+        except Exception as exc:  # noqa: BLE001
+            print("[振动] 振动失败：{}".format(exc))
 
 
 # --------------------------------------------------------------------------
@@ -475,6 +598,19 @@ class ArmWebManager:
         self.teacher = None
         self._replay_thread = None
         self._replay_stop = threading.Event()
+        #: 回放/规划执行黑匣子：最近若干帧的「轨迹目标 q / 限幅器基准 / 实测」。
+        #: 回放线程写入、回放结束时整体落盘（与笛卡尔黑匣子同一目录 logs/）。
+        self._replay_bb = collections.deque(maxlen=REPLAY_BB_FRAMES)
+        #: 示教逐帧黑匣子（`logs/teach_bb_*.json`）。回放/关节模式早年没有黑匣子，
+        #: 2026-10-14 失控后无法逐帧复盘；示教这条链同样会「恢复 kp 的那一帧猛冲」，
+        #: 所以要先把它记下来。
+        self._teach_bb = collections.deque(maxlen=REPLAY_BB_FRAMES)
+
+        # ---- 运动轨迹规划（2026-10-14）：用户标记若干途经点，自动规划路线并执行 ----
+        #: 已捕获的途经点列表，每项 `{"q":[...], "ids":[...], "label":str, "t":str}`。
+        #: `q` 取自实测反馈 `position_rad`（与示教轨迹**同一口径**），捕获顺序即途经顺序；
+        #: 规划/执行复用示教轨迹 JSON schema 与既有回放链（save→list_traj→replay）。
+        self._plan_points = []
 
         self._compliant = False
         self._window = DEFAULT_WINDOW
@@ -530,6 +666,8 @@ class ArmWebManager:
         self._temp_alarm_ids = set()
         #: 上次温度巡检的时刻
         self._temp_check_t = 0.0
+        #: 手柄振动提醒（温度报警长震 / 急停短震）；惰性打开手柄，不可用时静默降级
+        self._gp_rumble = _GamepadRumble()
 
         # ---- 视觉伺服（P3）----
         #: 抓取互斥：同一时刻只允许一次伺服，否则两个闭环会互相抢关节
@@ -715,6 +853,10 @@ class ArmWebManager:
             "running": bool(self.arm is not None and self.arm.is_running),
             "loop_count": int(self.arm.loop_count) if self.arm is not None else 0,
             "loop_hz": _r(self._loop_hz, 1),
+            # 控制环时序统计（H3 排查）：环周期/单周期耗时分位数 + 前端帧间隔估计。
+            # 真机 `Arm` 有 `timing_stats()`；SimArm 无 → null。
+            "timing": (getattr(self.arm, "timing_stats", lambda: None)()
+                       if self.arm is not None else None),
             "heartbeat_age": (_r(self.arm.heartbeat_age(), 3)
                               if self.arm is not None else None),
             "compliant": self._compliant,
@@ -735,6 +877,12 @@ class ArmWebManager:
             "gripper": None,
             "errors": list(self._logs[-40:]),
             "rec": self._rec_snapshot(),
+            "plan": self._plan_snapshot(),
+            # 回放（示教轨迹 / 规划轨迹共用同一条链）是否在跑：前端据此高亮停止态
+            "replaying": bool(self._replay_thread is not None),
+            #: 当前运动权限持有者（示教 / 回放 / 抓取 / 笛卡尔 / RCM / 柔顺 / 无）。
+            #: 服务端**唯一权威**；前端据此禁用冲突按钮（只是辅助，硬保护在服务端）。
+            "motion": self._motion_owner(),
             "camera": self._camera_snapshot(),
             # 推送自检：远程操作者据此判断「服务端活着 / 状态流没死」。
             # age = 距上一次成功推送的秒数，本字段本身就是一帧推送的产物，
@@ -1227,6 +1375,9 @@ class ArmWebManager:
 
         if newly:
             self._temp_alarm_ids |= set(hot)
+            # 手柄长震（用户要「较长的一次振动」）：在**广播/播报之前**先起振，
+            # 让触觉提醒尽量与前端 TTS 同时到达。只提醒，不动机器。
+            self._gp_rumble.play(1.0, 1.0, TEMP_RUMBLE_MS)
             detail = "、".join("{} = {:.1f}℃".format(
                 JOINT_NAMES.get(m, "ID{}".format(m)), hot[m])
                 for m in sorted(hot))
@@ -1271,6 +1422,8 @@ class ArmWebManager:
         if self.arm is None:
             return
         self._grab_stop.set()
+        # 手柄短震（用户要「短促一次」）：放在所有 await 之前，尽快给出触觉反馈
+        self._gp_rumble.play(1.0, 1.0, ESTOP_RUMBLE_MS)
         await self.stop_replay()
         try:
             await asyncio.to_thread(self.arm.emergency_stop, False)
@@ -1341,6 +1494,9 @@ class ArmWebManager:
     async def jog(self, mid, delta):
         if not self.enabled:
             return
+        # 瞬时指令闸门：示教 / 回放 / 抓取正在进行时不许插一脚（会抢同一批关节）
+        if not await self._require_no_owner("点动"):
+            return
         mid = int(mid)
         # ⚠️ 柔顺模式下**所有**关节 kp=0，位置指令不产生任何位置力矩 —— 旧版这里是
         #    **静默无反应**（用户实测「柔顺后手柄控不了 ID1–ID5，而夹爪能动」，因为
@@ -1366,6 +1522,10 @@ class ArmWebManager:
             return
         if not self._home:
             await self.log("warn", "未记录起始位姿")
+            return
+        # 瞬时指令闸门：示教 / 回放 / 抓取正在进行时不许回位（它们会在逐帧改写目标，
+        # 回位永远到不了位，且两股指令互斗）。
+        if not await self._require_no_owner("回位"):
             return
         # 同 `jog()`：柔顺模式下 kp=0，回位指令同样**静默无效**（目标动了但不出力）。
         # 回位是明确的「把臂开回起点」意图 → 自动退出柔顺。
@@ -1524,6 +1684,109 @@ class ArmWebManager:
             self.arm.limiter.commit(mid, pos)
         return ok
 
+    # ------------------------------------------------------------ 运动权限（模块互斥）
+    #
+    # 2026-10-14 23:02 事故定案：**同一批关节被两个模块同时下发指令 = 失控**。
+    # 当时是「轨迹规划回放还在跑 → 进示教 → 点保存」，回放线程仍逐帧 `set_target`
+    # 而示教线程逐帧把 kp 写 0 ⇒ 目标在跑、增益为 0；保存时恢复 kp 的下一帧，
+    # 回放仍在往轨迹点下发 ⇒ 机械臂自己启动。旧代码对此**没有任何互斥**：
+    # `start_teaching` 不停回放、不退笛卡尔/柔顺、不停抓取。
+    #
+    # 正确做法不是加一堆 if，而是**单一运动权限**：任何会驱动关节的模式入口，
+    # 先进同一道门。
+
+    #: 运动权限持有者的中文名（日志 / 前端提示共用）
+    MOTION_NAMES = {
+        "teach": "示教录制", "replay": "回放/规划执行", "grab": "视觉抓取",
+        "cart": "笛卡尔模式", "rcm": "定点旋转", "compliant": "柔顺模式",
+        "idle": "无",
+    }
+
+    def _motion_owner(self) -> str:
+        """
+        当前**实际**持有运动权限的模块。
+
+        ⚠️ **派生**而非另存一份状态 —— 上次失控的根因就是「标志说没跑、线程还在
+        改写目标」（两份真相不同步）。这里只读现存的权威来源：
+        `teacher.is_active` / `_replay_thread` / `_grab_busy` / `_compliant` /
+        `_rcm_mode` / `_cart_mode`。优先级按「谁最强势」排。
+        """
+        if self.teacher is not None and self.teacher.is_active:
+            return "teach"
+        if self._replay_thread is not None:
+            return "replay"
+        if self._grab_busy:
+            return "grab"
+        if self._compliant:
+            return "compliant"
+        if self._rcm_mode:
+            return "rcm"
+        if self._cart_mode:
+            return "cart"
+        return "idle"
+
+    async def _take_motion(self, who: str, what: str) -> str:
+        """
+        进入会驱动关节的模式前取得运动权限（同一时刻只允许一个持有者）。
+
+        Returns:
+            `""` = 放行；非空 = **拒绝原因**（已同时写进日志，前端会看到）。
+
+        规则：
+        * 无人持有 / 已是自己 → 放行；
+        * 持有者是**可视活动**（示教录制 / 回放 / 抓取）→ **拒绝**，绝不静默停掉。
+          旧版 `replay()` 会静默 `stop_teaching(save=False)`，把用户录了半天的动作
+          直接扔掉（遗留 H3）；
+        * 持有者是**被动模式**（柔顺 / 笛卡尔 / RCM）→ 沿用本仓既有惯例「先无扰动
+          退出、再接管位置控制」（与 `jog` / `home` / 回放进门同一条规则），
+          退出失败则拒绝。
+        """
+        cur = self._motion_owner()
+        if cur == who or cur == "idle":
+            return ""
+        name = self.MOTION_NAMES.get(cur, cur)
+        if cur == "teach":
+            st = self._teaching_state()
+            if st in ("recording", "paused"):
+                reason = "{}被拒绝：正在示教录制（{}），请先「停止并保存」".format(what, st)
+                await self.log("warn", reason)
+                return reason
+            await self.log("info", "{}：先收掉尚未开始的示教状态".format(what))
+            await self.stop_teaching(save=False)
+        elif cur in ("replay", "grab"):
+            reason = "{}被拒绝：正在「{}」，请先停止它再切换".format(what, name)
+            await self.log("warn", reason)
+            return reason
+        else:
+            await self.log("info", "{}：先无扰动退出「{}」并接管位置控制".format(what, name))
+            if cur == "compliant":
+                await self.set_compliant(False)
+            elif cur == "rcm":
+                await self.set_rcm_mode(False)
+            elif cur == "cart":
+                await self.set_cart_mode(False)
+        left = self._motion_owner()
+        if left not in ("idle", who):
+            reason = "{}被拒绝：「{}」未能停干净，仍持有运动权限".format(
+                what, self.MOTION_NAMES.get(left, left))
+            await self.log("error", reason)
+            return reason
+        return ""
+
+    async def _require_no_owner(self, what: str) -> bool:
+        """
+        瞬时指令（点动 / 回位）的闸门：示教或回放 / 抓取期间**拒绝**。
+
+        它们是一次性改目标，不会"接管位置控制"，所以不走 `_take_motion`
+        （那会去停掉别人）；但也不能在别人正在驱动同一批关节时插进去。
+        """
+        cur = self._motion_owner()
+        if cur in ("idle", "compliant", "cart", "rcm"):
+            return True
+        await self.log("warn", "{}被忽略：当前正在「{}」".format(
+            what, self.MOTION_NAMES.get(cur, cur)))
+        return False
+
     async def set_compliant(self, on: bool):
         if not self._require_enabled():
             await self.log("warn", "未使能，无法切换柔顺模式")
@@ -1531,6 +1794,12 @@ class ArmWebManager:
         on = bool(on)
         if on == self._compliant:
             return
+        if on:
+            # 运动权限：进柔顺会接管关节（kp=0），示教录制 / 回放 / 抓取期间不许进
+            # —— 否则「回放还在发目标 + kp 被归零」= 臂在重力下瘫软着走轨迹。
+            _reason = await self._take_motion("compliant", "进入柔顺模式")
+            if _reason:
+                return
         # 切柔顺会把 kp 归零、目标改成实测位置：视觉伺服的闭环基础被破坏，
         # 必须先把正在跑的伺服掐掉（否则它还在按 J 算增量，纯属白动）。
         self._grab_stop.set()
@@ -1677,7 +1946,16 @@ class ArmWebManager:
         #    地步，逆解方向完全由数值噪声决定 —— 2026-09-29 的失控正是
         #    「σ_min=0.0000 之下仍以 scale≥0.25 照发」造成的。拒绝在 `_cart_tick`
         #    的门禁②里做（只拒绝本帧 + 给一条可执行的提示，不等于那个死锁式冻结）。
-        solver = CartesianSolver(sigma_freeze=0.0)
+        # ⚠️ 软限位来源必须与真机限幅器同源，否则「求解器软限位」与「SafetyLimiter 硬限位」
+        #    打架（2026-10-13 用户反馈「有保护锁到不了 / 动作和意图不匹配」的根因）：
+        #      * 真机（hardware）：用实测全行程 `ARM_MOTOR_LIMITS` 经 sign/m0 换算到 q 空间，
+        #        两侧内缩 `CART_SOFT_MARGIN` —— 与 `build_measured_limits` 同一张表、量纲同源；
+        #      * 仿真（sim）：虚拟 q 以 0 起算、无零位偏移，沿用默认保守表 `ARM_SOFT_LIMITS`。
+        soft = None
+        if self.mode == "hardware" and self._cart_mapping_ok():
+            mp = self._mapping or {}
+            soft = cart_soft_limits_from_motor(mp["sign"], mp["m0"])
+        solver = CartesianSolver(sigma_freeze=0.0, soft_limits=soft)
         if not solver.available:
             self._cart_error = "逆解不可用：{}".format(solver.load_error)
             return None
@@ -2010,6 +2288,12 @@ class ArmWebManager:
             await self.broadcast(self.snapshot())
             return
 
+        # 运动权限：进笛卡尔会接管位置控制。`_ik_entry_gates` 只处理了柔顺，
+        # 漏了示教录制 / 回放 / 抓取 —— 这里统一在进门最前面挡掉。
+        _reason = await self._take_motion("cart", "进入笛卡尔模式")
+        if _reason:
+            return
+
         # ---- 进入笛卡尔模式：先把「进入中」亮给所有前端 ----
         # 真机进门要先限速回软件零位（`_cart_home_before_entry`，可达数秒），期间
         # 快照的 cart_mode 仍是 False —— 手机端若只认 cart_mode，会把这段过程误读成
@@ -2111,6 +2395,11 @@ class ArmWebManager:
             # 退出 RCM 与退出笛卡尔同为「可能已有异常运动」的时间点：黑匣子落盘
             await self._cart_bb_dump("exit_rcm")
             await self.broadcast(self.snapshot())
+            return
+
+        # 运动权限：同笛卡尔（示教录制 / 回放 / 抓取期间拒绝进门）
+        _reason = await self._take_motion("rcm", "进入定点旋转（RCM）模式")
+        if _reason:
             return
 
         # ---- RCM 与笛卡尔互斥：先正式退出笛卡尔（含对齐与黑匣子落盘）----
@@ -2635,6 +2924,101 @@ class ArmWebManager:
         await self.log("info", "笛卡尔黑匣子已落盘（{} 帧）：{}".format(
             len(frames), path))
 
+    # ------------------------------------------------------------ 回放黑匣子
+    def _replay_bb_append(self, t, ids, q):
+        """
+        记一帧回放黑匣子（内存环形缓冲，开销固定）。
+
+        记的是**回放实际下发的轨迹目标 `q`** 与同一时刻的「实测 `meas` / 限幅器
+        基准 `last` / 目标表 `tgt`」—— 复盘时才能判断是哪一帧开始目标 `q` 与
+        限幅基准 `last` 脱节（那正是 kp 力矩被打满、机械臂猛拽的充要条件）。
+        """
+        try:
+            fb = self.arm.get_feedback() if self.arm is not None else {}
+            last = {mid: self.arm.limiter.last_command(mid) for mid in ids}
+            tgt = {mid: self.arm.get_target(mid) for mid in ids}
+        except Exception:  # noqa: BLE001
+            fb, last, tgt = {}, {}, {}
+        self._replay_bb.append({
+            "t": round(time.time(), 3),
+            "traj_t": round(float(t), 4),
+            "q": {mid: float(v) for mid, v in zip(ids, q)},
+            "meas": {mid: (fb.get(mid) or {}).get("position_rad") for mid in ids},
+            "last": last,
+            "tgt": tgt,
+        })
+
+    def _replay_bb_dump(self, tag: str):
+        """
+        把回放黑匣子落盘并清空缓冲。
+
+        **同步**方法：由回放线程在结束时直接调用（不在控制环路径上，写盘不影响
+        实时性）。目录与笛卡尔黑匣子相同（`logs/`），文件名前缀区分。
+        """
+        if not self._replay_bb:
+            return
+        frames = list(self._replay_bb)
+        self._replay_bb.clear()
+        try:
+            CART_BB_DIR.mkdir(parents=True, exist_ok=True)
+            path = CART_BB_DIR / "replay_bb_{}_{}.json".format(
+                time.strftime("%Y%m%d_%H%M%S"), tag)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"tag": tag, "frames": frames}, f,
+                          ensure_ascii=False, indent=1)
+        except OSError as exc:
+            print("[回放] 黑匣子落盘失败：{}".format(exc))
+            return
+        print("[回放] 黑匣子已落盘（{} 帧）：{}".format(len(frames), path))
+
+    def _teach_bb_append(self, teacher):
+        """
+        示教逐帧黑匣子（由 `DragTeacher` 的采样线程每帧回调）。
+
+        记 `meas` / 限幅器基准 `last` / 目标表 `tgt` / 位置环增益 `kp`。
+        「示教与别的模块抢同一批关节」时的指纹是：`tgt` 与 `meas` 先分家，
+        而 `kp` 在 0 与非 0 之间来回跳（示教线程写 0、别人写回）——
+        这三条一起看才能判定到底是谁在驱动机器。
+        同时记 `owner`（当时的运动权限持有者），直接回答「有没有第二个模块插进来」。
+        """
+        try:
+            arm = self.arm
+            if arm is None:
+                return
+            ids = list(teacher.record_ids)
+            fb = arm.get_feedback()
+            gn = arm.get_gains()
+            self._teach_bb.append({
+                "t": round(time.time(), 3),
+                "state": str(teacher.state).strip().lower(),
+                "owner": self._motion_owner(),
+                "meas": {mid: (fb.get(mid) or {}).get("position_rad") for mid in ids},
+                "last": {mid: arm.limiter.last_command(mid) for mid in ids},
+                "tgt": {mid: arm.get_target(mid) for mid in ids},
+                "kp": {mid: (gn.get(mid) or (None, None))[0] for mid in ids},
+                "kd": {mid: (gn.get(mid) or (None, None))[1] for mid in ids},
+            })
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _teach_bb_dump(self, tag: str):
+        """把示教黑匣子落盘并清空（`stop_teaching` 的收尾路径调用）"""
+        if not self._teach_bb:
+            return
+        frames = list(self._teach_bb)
+        self._teach_bb.clear()
+        try:
+            CART_BB_DIR.mkdir(parents=True, exist_ok=True)
+            path = CART_BB_DIR / "teach_bb_{}_{}.json".format(
+                time.strftime("%Y%m%d_%H%M%S"), tag)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"tag": tag, "frames": frames}, f,
+                          ensure_ascii=False, indent=1)
+        except OSError as exc:
+            print("[示教] 黑匣子落盘失败：{}".format(exc))
+            return
+        print("[示教] 黑匣子已落盘（{} 帧）：{}".format(len(frames), path))
+
     async def gripper(self, action: str, pos=None):
         if not self._require_enabled():
             await self.log("warn", "未使能，夹爪指令被忽略")
@@ -2879,6 +3263,12 @@ class ArmWebManager:
             return self._grab_fail(kind, "机械臂未使能 —— 视觉伺服会真的动，请先「使能」")
         if self._grab_busy:
             return self._grab_fail(kind, "已有一次视觉抓取在进行（互斥），请等它结束或按急停")
+        # 运动权限：示教录制 / 回放期间不许起抓取（两股指令抢同一批关节）。
+        # 柔顺 / 笛卡尔 / RCM 会被无扰动退出并接管位置控制（否则 set_joint 在
+        # kp=0 下是静默假动作）。
+        _reason = await self._take_motion("grab", "视觉抓取")
+        if _reason:
+            return self._grab_fail(kind, _reason)
         if not VISION_CV2_AVAILABLE:
             return self._grab_fail(kind, "未安装 opencv-python/numpy，无法做视觉")
 
@@ -2957,6 +3347,14 @@ class ArmWebManager:
         if not self._require_enabled():
             await self.log("warn", "未使能，无法进入示教")
             return
+        # 运动权限：回放 / 抓取期间**拒绝**进示教。旧版这里不停回放 —— 回放线程
+        # 仍逐帧 `set_target` 改目标，而示教线程逐帧把 kp 写 0 ⇒ 目标在跑、增益为 0，
+        # 臂在重力下瘫软着「走」轨迹；点保存恢复 kp 的下一帧回放仍在发轨迹点，
+        # 机械臂就会自己启动（2026-10-14 23:02 事故）。柔顺 / 笛卡尔 / RCM 会被
+        # 无扰动退出并接管位置控制。
+        _reason = await self._take_motion("teach", "进入示教")
+        if _reason:
+            return
         try:
             if self.teacher is None or not self.teacher.is_active:
                 from arm_control.teaching import DragTeacher
@@ -2970,6 +3368,9 @@ class ArmWebManager:
                 self.teacher = DragTeacher(
                     arm=self.arm, gravity=self.gravity, ids=_ctl_ids,
                     record_ids=_rec_ids, out_dir=str(TRAJ_DIR), verbose=False,
+                    # 逐帧黑匣子：示教这条链同样会「恢复 kp 的那一帧猛冲」，
+                    # 出事时至少能逐帧复盘「谁在改写目标 / kp 是不是被写回」。
+                    on_tick=self._teach_bb_append,
                 )
                 await asyncio.to_thread(self.teacher.start)
             await asyncio.to_thread(self.teacher.begin_record, label)
@@ -3009,12 +3410,24 @@ class ArmWebManager:
         except Exception as exc:  # noqa: BLE001
             await self.log("error", "退出示教异常：{}".format(exc))
         self.teacher = None
-        # 退出示教：夹爪恢复位置控制 —— 必须**无扰动**地恢复（先把目标与限幅器增量
-        # 基准对齐实测位置），否则 kp 从 0 回到 8 的瞬间会按「旧目标 − 被手拖走的
-        # 实际位置」猛夹一下。
-        if self.arm is not None and GRIPPER_ID in self.arm.limiter:
-            self._align_targets(self.arm.get_feedback(), [GRIPPER_ID], strict=False)
-            self.arm.set_gains(GRIPPER_ID, GRIP_KP, GRIP_KD)
+        # 退出示教：**所有受控关节**都要无扰动地恢复位置控制 —— 先把目标与限幅器
+        # 增量基准**一起**对齐实测位置（`_align_targets` 内部会 `limiter.commit`），
+        # 再恢复各自的位置环增益（臂关节 `_kp/_kd`、夹爪 `GRIP_KP/GRIP_KD`）。
+        # ⚠️ 只对齐夹爪是**不够**的：示教期间 ID1–5 的 kp=0，而限幅器增量基准
+        #    `_last_cmd` 一直停在「进入示教那一刻」的位姿（示教环每帧只写增益、
+        #    不更新目标，控制环便把目标钳到旧基准并一直停在那里）。若退出时不 commit
+        #    基准，那么下一次恢复 kp 的那一帧里电机会按「旧基准位姿 − 被手拖走的实际
+        #    位置」算出巨大误差 → 力矩打满、机械臂被**猛地拽回旧位姿**。
+        #    2026-10-14 轨迹规划「生成并执行」失控即此路径（见 debug-trajectory-runaway.md）：
+        #    进入示教时的位姿≈初始零位，故表现为「先回到初始零位再回放」。
+        if self.arm is not None:
+            ids = list(self.arm.limiter.ids)
+            self._align_targets(self.arm.get_feedback(), ids, strict=False)
+            for mid in ids:
+                _k, _d = _replay_gains(mid, self._kp, self._kd)
+                self.arm.set_gains(mid, _k, _d)
+        # 示教黑匣子落盘（退出示教的收尾点：这里正是「恢复 kp 的那一帧」所在地）
+        self._teach_bb_dump("save" if path else "nosave")
         if path:
             await self.log("info", "轨迹已保存：{}".format(os.path.basename(path)))
             await self.broadcast({"type": "traj_list",
@@ -3085,8 +3498,13 @@ class ArmWebManager:
         except Exception as exc:  # noqa: BLE001
             await self.log("error", "读取轨迹失败：{}".format(exc))
             return
-        if self.teacher is not None and self.teacher.is_active:
-            await self.stop_teaching(save=False)
+        # 运动权限：示教录制 / 抓取期间**拒绝**回放 —— 不再静默丢弃在录的示教。
+        # 旧版这里是 `stop_teaching(save=False)`：用户录到一半点「生成并执行」，
+        # 录好的动作被直接扔掉且毫无提示（遗留 H3）。现在改为显式拒绝 + 日志，
+        # 用户能看见「请先停止并保存示教」。
+        _reason = await self._take_motion("replay", "回放")
+        if _reason:
+            return
 
         # 同 `jog()` / `home()` / `set_cart_mode()`：回放是**电动运动**，柔顺模式下
         # kp=0 会让它「目标在变、臂不动」，却照报「开始回放」—— 静默假动作。
@@ -3123,10 +3541,32 @@ class ArmWebManager:
             dense = resample_trajectory(traj, rate=100.0, smooth=False)
             if not dense:
                 return
-            q_start = dense[0][1]
-            for i, mid in enumerate(ids):
+            # 起播必须**无扰动**：先把目标与限幅器增量基准**一起**对齐当前实测位置，
+            # 再恢复增益。否则若基准残留着旧位姿（刚退出示教 / 柔顺），恢复 kp 的那一帧
+            # 会按「旧位姿 − 实际位置」算出巨大误差 → 力矩打满、机械臂被猛地拽走
+            # （2026-10-14「生成并执行」失控）。对齐后，下面的播放循环会把目标从当前
+            # 位姿**限速**（≤ SafetyLimiter.max_vel）平滑带到轨迹首点，不再瞬跳。
+            #
+            # ⚠️⚠️ 绝不回退到轨迹首点：若某关节反馈缺失却把限幅器基准 commit 成
+            #     轨迹首点，就等于「基准=远点 + 恢复 kp」——正是上面这条失控的形态。
+            #     缺反馈时**拒绝回放**（宁可不走，也不能带着错基准恢复增益）。
+            fb = arm.get_feedback()
+            missing = [mid for mid in ids
+                       if (fb.get(mid) or {}).get("position_rad") is None]
+            if missing:
+                print("[回放] 拒绝起播：ID{} 无实测反馈（拒绝用轨迹首点做限幅基准）"
+                      .format(missing))
+                return
+            snap = []
+            for mid in ids:
                 _k, _d = _replay_gains(mid, self._kp, self._kd)
-                arm.set_target(mid, q_start[i], kp=_k, kd=_d)
+                cur = float(fb[mid]["position_rad"])
+                arm.set_target(mid, cur, kp=_k, kd=_d)
+                arm.limiter.commit(mid, cur)
+                snap.append("ID{} meas={:.4f} prev={} tgt={:.4f} kp={} kd={}".format(
+                    mid, cur, arm.limiter.last_command(mid),
+                    arm.get_target(mid), _k, _d))
+            print("[回放] 起播对齐（无扰动）: " + " | ".join(snap))
             if stop.wait(0.3):
                 return
 
@@ -3144,10 +3584,12 @@ class ArmWebManager:
                             return
                     for i, mid in enumerate(ids):
                         arm.set_target(mid, q[i])
+                    self._replay_bb_append(t, ids, q)
         except Exception as exc:  # noqa: BLE001
             print("[回放] 异常：{}: {}".format(type(exc).__name__, exc))
         finally:
             self._replay_thread = None
+            self._replay_bb_dump("stop")
 
     async def stop_replay(self):
         if self._replay_thread is None:
@@ -3158,6 +3600,135 @@ class ArmWebManager:
             await asyncio.to_thread(th.join, 2.0)
         self._replay_thread = None
         await self.log("info", "回放已停止")
+
+    # ------------------------------------------------------------ 运动轨迹规划
+    def _plan_snapshot(self) -> dict:
+        return {
+            "n": len(self._plan_points),
+            "points": [dict(p) for p in self._plan_points],
+        }
+
+    def _plan_target_ids(self):
+        """规划涉及的关节 ID：臂关节 +（存在则）夹爪 —— 与示教 `record_ids` 一致。"""
+        ids = list(ARM_IDS)
+        if self.arm is not None and GRIPPER_ID in self.arm.limiter:
+            ids = ids + [GRIPPER_ID]
+        return ids
+
+    async def plan_capture(self, label: str = ""):
+        """把**当前实测关节姿态**捕获为一个途经点（按捕获顺序作为途经顺序）。"""
+        if not self._require_enabled():
+            await self.log("warn", "未使能，无法捕获途经点")
+            return
+        if self.arm is None:
+            return
+        ids = self._plan_target_ids()
+        fb = self.arm.get_feedback()
+        q = []
+        for mid in ids:
+            f = fb.get(mid) or {}
+            if f.get("position_rad") is None:
+                await self.log("error", "ID{} 无反馈，捕获途经点失败".format(mid))
+                return
+            q.append(float(f["position_rad"]))
+        self._plan_points.append({
+            "q": [round(v, 6) for v in q],
+            "ids": list(ids),
+            "label": str(label or ""),
+            "t": time.strftime("%H:%M:%S"),
+        })
+        await self.log("info", "已捕获途经点 #{}（{} 关节）".format(
+            len(self._plan_points), len(ids)))
+        await self.broadcast(self.snapshot())
+
+    async def plan_clear(self):
+        self._plan_points = []
+        await self.log("info", "已清空途经点")
+        await self.broadcast(self.snapshot())
+
+    async def plan_delete(self, index):
+        try:
+            i = int(index)
+        except (TypeError, ValueError):
+            return
+        if 0 <= i < len(self._plan_points):
+            self._plan_points.pop(i)
+            await self.log("info", "已删除途经点 #{}".format(i + 1))
+            await self.broadcast(self.snapshot())
+
+    def _plan_ids_consistent(self):
+        """所有途经点的关节集合必须一致，否则无法用同一条轨迹表达。"""
+        if not self._plan_points:
+            return None
+        ids = list(self._plan_points[0]["ids"])
+        for p in self._plan_points:
+            if list(p["ids"]) != ids:
+                return None
+        return ids
+
+    def _build_plan_traj(self, cruise: float, smooth: bool, notes: str,
+                         accel: float = 0.0, jerk: float = 0.0):
+        ids = self._plan_ids_consistent()
+        if ids is None:
+            raise TeachError("途经点的关节集合不一致，无法规划（请清空后重新捕获）")
+        pts = [{"q": p["q"], "label": p.get("label", "")}
+               for p in self._plan_points]
+        return plan_trajectory(pts, ids=ids, rate=100.0,
+                               cruise_speed=float(cruise), smooth=bool(smooth),
+                               notes=notes,
+                               accel_limit=(float(accel) or None),
+                               jerk_limit=(float(jerk) or None))
+
+    def _save_plan_traj(self, traj) -> str:
+        TRAJ_DIR.mkdir(parents=True, exist_ok=True)
+        path = TRAJ_DIR / "plan_{}.json".format(time.strftime("%Y%m%d_%H%M%S"))
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(traj, f, ensure_ascii=False, indent=1)
+        return str(path)
+
+    async def plan_build(self, cruise: float = 0.5, smooth: bool = True,
+                         notes: str = "", accel: float = 0.0, jerk: float = 0.0):
+        """把途经点规划为轨迹并**保存**（只生成，不运动）。"""
+        try:
+            traj = self._build_plan_traj(cruise, smooth, notes, accel, jerk)
+            path = await asyncio.to_thread(self._save_plan_traj, traj)
+        except TeachError as exc:
+            await self.log("error", "轨迹规划失败：{}".format(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            await self.log("error", "轨迹规划异常：{}: {}".format(
+                type(exc).__name__, exc))
+            return
+        await self.log("info", "轨迹规划完成：{} 途经点 → {} 采样点，已保存 {}".format(
+            len(self._plan_points), len(traj["samples"]), os.path.basename(path)))
+        if traj.get("dynamics"):
+            d = traj["dynamics"]
+            await self.log("info", "动力学限制：时间轴×{}，峰值 v={} a={} j={}".format(
+                d.get("time_scale"), d.get("max_vel"), d.get("max_accel"),
+                d.get("max_jerk")))
+        await self.broadcast({"type": "traj_list", "files": self.list_traj()})
+        await self.broadcast(self.snapshot())
+
+    async def plan_run(self, cruise: float = 0.5, smooth: bool = True,
+                       speed: float = 1.0, loop: int = 1,
+                       accel: float = 0.0, jerk: float = 0.0):
+        """规划并**立即回放执行**（先生成保存，再走既有回放链）。"""
+        if not self._require_enabled():
+            await self.log("warn", "未使能，无法执行规划轨迹")
+            return
+        try:
+            traj = self._build_plan_traj(cruise, smooth, "轨迹规划（执行）", accel, jerk)
+            path = await asyncio.to_thread(self._save_plan_traj, traj)
+        except TeachError as exc:
+            await self.log("error", "轨迹规划失败：{}".format(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            await self.log("error", "轨迹规划异常：{}: {}".format(
+                type(exc).__name__, exc))
+            return
+        await self.broadcast({"type": "traj_list", "files": self.list_traj()})
+        # 复用既有回放链（含限幅器限速、柔顺模式自动退出、可中途停止）
+        await self.replay(os.path.basename(path), speed, loop)
 
     # ------------------------------------------------------------ 状态流
     def _update_loop_hz(self):
@@ -3277,6 +3848,25 @@ class ArmWebManager:
             await self.stop_replay()
         elif mtype == "list_traj":
             await self.broadcast({"type": "traj_list", "files": self.list_traj()})
+        elif mtype == "plan_capture":
+            await self.plan_capture(str(msg.get("label", "")))
+        elif mtype == "plan_clear":
+            await self.plan_clear()
+        elif mtype == "plan_delete":
+            await self.plan_delete(msg.get("index"))
+        elif mtype == "plan_build":
+            await self.plan_build(float(msg.get("cruise", 0.5)),
+                                  bool(msg.get("smooth", True)),
+                                  str(msg.get("notes", "")),
+                                  float(msg.get("accel", 0.0) or 0.0),
+                                  float(msg.get("jerk", 0.0) or 0.0))
+        elif mtype == "plan_run":
+            await self.plan_run(float(msg.get("cruise", 0.5)),
+                                bool(msg.get("smooth", True)),
+                                float(msg.get("speed", 1.0)),
+                                int(msg.get("loop", 1)),
+                                float(msg.get("accel", 0.0) or 0.0),
+                                float(msg.get("jerk", 0.0) or 0.0))
         elif mtype == "heartbeat":
             await self.handle_heartbeat()
         else:
@@ -3494,6 +4084,9 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="六轴机械臂网页控制台", lifespan=lifespan)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+# URDF + mesh 资源（只读）—— 仿真窗口前端加载用；目录缺失时跳过，不影响其余功能
+if URDF_DIR.is_dir():
+    app.mount("/urdf", StaticFiles(directory=str(URDF_DIR)), name="urdf")
 
 
 # ⚠️ 静态资源必须**每次重验证**：改完前端（style.css / app.js）后用户在页面里刷新却仍

@@ -77,6 +77,7 @@ ID4 自身力矩噪声级（靠耦合力矩解 m0，±0.2 rad）→ 见文档 §
 
     python -m arm_control.gravity --check                 # 检查 URDF / Pinocchio 可用性
     python -m arm_control.gravity --check --mapping <solve.json>   # 带上辨识出的 sign/m0
+    python -m arm_control.gravity --check --payload '{"mass":0.5,"com":[0,0,0.05]}'  # 带末端负载
     python -m arm_control.gravity --probe --port COM10    # 只读读当前位置并算一遍重力力矩
     python -m arm_control.gravity --selftest              # 离线自检
 """
@@ -159,6 +160,10 @@ SIGN_CRITICAL = [2, 3, 5]
 
 #: 重力常数
 GRAVITY = 9.81
+
+#: 负载（末端工具/工件）默认挂载的 URDF 帧名 —— 与 `teleop_cartesian.TOOL_FRAME`、
+#: `teach_transform.TOOL_FRAME` 同源（本机工具帧 = `tool_tcp`）
+DEFAULT_PAYLOAD_FRAME = "tool_tcp"
 
 
 class GravityError(RuntimeError):
@@ -268,6 +273,136 @@ def motor_limits_from_soft(sign: dict, m0: dict, soft_limits: dict = None) -> di
 
 
 # --------------------------------------------------------------------------
+# 负载（末端工具/工件）参数
+# --------------------------------------------------------------------------
+def normalize_payload(payload, frame: str = None) -> dict:
+    """
+    规范化「末端负载」参数（对照报告 §4.2 / P10「负载管理」）。
+
+    负载 = 挂在工具帧上的**附加质量**：质量 m、质心 `com`（**工具帧**下的 m），
+    以及可选转动惯量（相对质心）。前馈力矩 `τ = RNEA(q)` 里只含 URDF 本体，
+    带上负载才能把「抓手/工件」的重量一起补偿掉 —— 否则抓上重物后前馈会**偏弱**，
+    静止时靠 kp 顶住、拖动发黏。
+
+    Args:
+        payload: None（无负载）/ dict，键::
+
+            mass     : 质量 kg（必填，≥0 的有限数；0 = 无负载）
+            com      : 质心 [x,y,z]（m，**工具帧**内，默认为 [0,0,0] 即工具点）
+            inertia  : 可选转动惯量（相对**质心**、工具帧取向）。三种写法皆可：
+                       * 长度 6 序列 = URDF 顺序 [ixx, ixy, ixz, iyy, iyz, izz]
+                       * 3x3 嵌套序列（对称矩阵）
+                       * dict {"ixx":..,"ixy":..,"ixz":..,"iyy":..,"iyz":..,"izz":..}
+                       缺省 = 0（只补重力矩，转动惯量对**静态**重力矩无影响）
+        frame: 负载挂载的帧名（默认 `DEFAULT_PAYLOAD_FRAME`）；仅记录在返回值里。
+
+    Returns:
+        {"mass": float, "com": [x,y,z], "inertia": [6], "frame": str}  或 None
+
+    Raises:
+        GravityError: 字段缺失/非有限/形状或对称性非法
+    """
+    if payload is None:
+        return None
+    if not isinstance(payload, dict):
+        raise GravityError("payload 必须是 dict 或 None，得到 {}".format(type(payload)))
+
+    if "mass" not in payload:
+        raise GravityError("payload 缺 mass 字段")
+    mass = float(payload["mass"])
+    if not math.isfinite(mass) or mass < 0.0:
+        raise GravityError("payload.mass={} 非法（须为 ≥0 的有限数 kg）".format(mass))
+
+    com_raw = payload.get("com", [0.0, 0.0, 0.0])
+    com = [float(v) for v in com_raw] if com_raw is not None else [0.0, 0.0, 0.0]
+    if len(com) != 3:
+        raise GravityError("payload.com 必须是长度 3 的 [x,y,z]（米）")
+    if not all(math.isfinite(v) for v in com):
+        raise GravityError("payload.com 含非有限数（{}）".format(com))
+
+    inertia = _normalize_inertia(payload.get("inertia"))
+    return {"mass": mass, "com": com, "inertia": inertia,
+            "frame": str(frame or DEFAULT_PAYLOAD_FRAME)}
+
+
+def _normalize_inertia(raw) -> list:
+    """把负载惯量的各种写法统一成 URDF 顺序 6 元组 [ixx,ixy,ixz,iyy,iyz,izz]"""
+    keys = ("ixx", "ixy", "ixz", "iyy", "iyz", "izz")
+    if raw is None:
+        return [0.0] * 6
+    if isinstance(raw, dict):
+        if not all(k in raw for k in keys):
+            raise GravityError("payload.inertia 作为 dict 时必须含 {}".format(list(keys)))
+        vals = [float(raw[k]) for k in keys]
+    else:
+        arr = np.asarray(raw, dtype=float) if np is not None else None
+        if arr is None:
+            raise GravityError("读取负载惯量需要 numpy")
+        if arr.shape == (3, 3):
+            if not np.allclose(arr, arr.T, atol=1e-12):
+                raise GravityError("payload.inertia 的 3x3 矩阵必须对称")
+            vals = [float(arr[0, 0]), float(arr[0, 1]), float(arr[0, 2]),
+                    float(arr[1, 1]), float(arr[1, 2]), float(arr[2, 2])]
+        elif arr.size == 6:
+            vals = [float(v) for v in arr.ravel()]
+        else:
+            raise GravityError("payload.inertia 形状非法：须为 6 元序列或 3x3 矩阵，得到 {}".format(arr.shape))
+    if not all(math.isfinite(v) for v in vals):
+        raise GravityError("payload.inertia 含非有限数")
+    return vals
+
+
+def _inertia6_to_matrix(vals) -> "np.ndarray":
+    """URDF 顺序 6 元组 → 3x3 对称惯量矩阵"""
+    ixx, ixy, ixz, iyy, iyz, izz = (float(v) for v in vals)
+    return np.array([
+        [ixx, ixy, ixz],
+        [ixy, iyy, iyz],
+        [ixz, iyz, izz],
+    ])
+
+
+def payload_torque_analytic(kin, q_deg, mass: float, com, gravity: float = GRAVITY) -> dict:
+    """
+    解析计算「点质量负载」的重力**补偿**力矩（独立于 RNEA 的交叉验证用）。
+
+    静止时负载对关节 i 产生的重力广义力矩为 `a_i · ((p_com − o_i) × (m·g))`
+    （把负载往下拽的方向）；**补偿**力矩取其相反数，与 pinocchio `rnea` 的符号
+    约定一致（`rnea` 静止时返回抵消重力所需的关节力矩）。故::
+
+        τ_i = − a_i · ((p_com − o_i) × (m·g)),   p_com = p_tool + R_tool·com
+
+    静止重力力矩只取决于**质量与质心**（转动惯量不参与），所以对质心在工具帧内的
+    点质量该式应逐位等于「带负载 RNEA 减空载 RNEA」。
+
+    Args:
+        kin:    `DeepArmKinematics`（需具备 `_fk_chain`/`_q_by_name`，即本仓库的实现）
+        q_deg:  URDF 关节角（度，链顺序 first..fifth）
+        mass:   质量 kg
+        com:    工具帧下的质心 [x,y,z]（m）
+        gravity: 重力加速度
+
+    Returns:
+        {关节名: 补偿力矩(N·m)}（URDF 关节角空间，未过 sign/scale）
+    """
+    import numpy as _np
+    T_tool, frames = kin._fk_chain(kin._q_by_name(q_deg))
+    p_tool = T_tool[:3, 3]
+    p_com = p_tool + T_tool[:3, :3] @ _np.asarray(com, dtype=float)
+    F = _np.array([0.0, 0.0, -float(gravity)]) * float(mass)
+    out = {}
+    for j, T0 in frames:
+        if j.kind != "revolute":
+            continue
+        a = T0[:3, :3] @ j.axis
+        n = float(_np.linalg.norm(a))
+        if n > 1e-12:
+            a = a / n
+        out[j.name] = -float(a @ _np.cross(p_com - T0[:3, 3], F))
+    return out
+
+
+# --------------------------------------------------------------------------
 # 姿态取值（整臂）
 # --------------------------------------------------------------------------
 def _arm_positions(arm, override=None) -> dict:
@@ -323,6 +458,8 @@ class GravityCompensator:
         alpha: float = 0.35,
         ratio: float = 1.0,
         abs_limit: float = None,
+        payload: dict = None,
+        payload_frame: str = None,
     ):
         """
         Args:
@@ -339,6 +476,10 @@ class GravityCompensator:
             alpha:          EMA 平滑系数（越大越跟随，越小越平滑），0~1
             ratio:          前馈力矩缩放（1.0 = 全补偿；调试可先 0.5）
             abs_limit:      单关节前馈绝对值上限（None = 交给 SafetyLimiter）
+            payload:        末端负载 `{"mass","com","inertia"}`（见 `normalize_payload`），
+                            None = 无负载。挂到 `payload_frame` 上并入 RNEA，
+                            使前馈把抓手/工件的重量一起补偿（报告 P10 负载管理）。
+            payload_frame:  负载帧名，默认 `DEFAULT_PAYLOAD_FRAME`（`tool_tcp`）
         """
         self.urdf_path = urdf_path or DEFAULT_URDF
         self.inertia_config = inertia_config
@@ -355,12 +496,16 @@ class GravityCompensator:
         self.alpha = float(alpha)
         self.ratio = float(ratio)
         self.abs_limit = abs_limit
+        self.payload_frame = str(payload_frame or DEFAULT_PAYLOAD_FRAME)
+        self.payload = normalize_payload(payload, frame=self.payload_frame)
 
         self.model = None
         self.data = None
         self._smoothed = {}
         self._last_torques = {}
         self._load_error = None
+        self._payload_jid = None
+        self._base_inertia = None
 
         if not PINOCCHIO_AVAILABLE:
             self._load_error = "未安装 pinocchio（pip install pin）"
@@ -383,6 +528,12 @@ class GravityCompensator:
         except Exception as exc:  # noqa: BLE001
             self._load_error = "加载 URDF 失败：{}".format(exc)
             self.model = None
+            return
+
+        # 末端负载（抓手/工件）：并入工具帧所在 body 的惯量；失败即显式报错，
+        # 不做「静默不补偿」——静默会让操作者以为负载已计入而误判手感。
+        if self.payload is not None and self.payload["mass"] > 0.0:
+            self._apply_payload(self.payload)
 
     # ---- 状态 ----
     @property
@@ -405,13 +556,21 @@ class GravityCompensator:
         if not self.available:
             return "重力补偿不可用：{}".format(self._load_error)
         return (
-            "重力补偿就绪：nq={} nv={} bodies={} URDF={} 映射={} 符号={} 零位={} 幅度={} α={} 比例={}".format(
+            "重力补偿就绪：nq={} nv={} bodies={} URDF={} 映射={} 符号={} 零位={} 幅度={} α={} 比例={} 负载={}".format(
                 self.model.nq, self.model.nv, self.model.nbodies,
                 os.path.basename(self.urdf_path), self.joint_map,
                 self.joint_signs, self.zero_offset, self.tau_scale,
-                self.alpha, self.ratio,
+                self.alpha, self.ratio, self.payload_summary(),
             )
         )
+
+    def payload_summary(self) -> str:
+        """负载描述（供 `info()`/UI 展示）"""
+        if self.payload is None or self.payload["mass"] <= 0.0:
+            return "无"
+        p = self.payload
+        return "m={:.3f}kg com=[{:.3f},{:.3f},{:.3f}] frame={}".format(
+            p["mass"], p["com"][0], p["com"][1], p["com"][2], p["frame"])
 
     # ---- 核心计算 ----
     def _to_pin_q(self, q_by_id: dict):
@@ -587,6 +746,76 @@ class GravityCompensator:
             print("[重力补偿] 已卸载，恢复纯 PD 控制")
 
     # ---- 惯量参数 ----
+    def _tool_frame_in_joint(self, frame: str):
+        """
+        工具帧在其**父关节系**下的常量位姿 `X`（`X.rotation`/`X.translation`）。
+
+        用 `forwardKinematics` + `updateFramePlacements` 在零位求两帧世界位姿后取
+        相对量 —— 避免依赖 `Frame.placement` 相对的是 parentJoint 还是 parentFrame
+        这一版本差异。
+        """
+        try:
+            fid = int(self.model.getFrameId(frame))
+        except Exception:  # noqa: BLE001
+            fid = -1
+        if fid < 0 or fid >= len(self.model.frames):
+            raise GravityError("URDF 内找不到负载帧 {}（无法挂载末端负载）".format(frame))
+        fr = self.model.frames[fid]
+        jid = int(fr.parentJoint)
+        q0 = pin.neutral(self.model)
+        pin.forwardKinematics(self.model, self.data, q0)
+        pin.updateFramePlacements(self.model, self.data)
+        return jid, self.data.oMi[jid].inverse() * self.data.oMf[fid]
+
+    def _apply_payload(self, payload: dict):
+        """
+        把负载惯量**并入工具帧所在 body**（`model.inertias[jid]`），RNEA 随即可见。
+
+        并入（而非 `appendBodyToJoint` 新增 body）的好处：`nbodies` 不变，
+        `_apply_inertia_config` 的 L2..L6 body 索引不受影响，且**可随时换负载**
+        （`set_payload` 先还原基线再叠加）。
+        """
+        if not self.available:
+            raise GravityError("模型不可用，无法挂载负载")
+        frame = payload.get("frame") or self.payload_frame
+        jid, X = self._tool_frame_in_joint(frame)
+        R = np.asarray(X.rotation, dtype=float)
+        p = np.asarray(X.translation, dtype=float)
+        m = float(payload["mass"])
+        com_joint = p + R @ np.asarray(payload["com"], dtype=float)
+        Ic_joint = R @ _inertia6_to_matrix(payload["inertia"]) @ R.T
+
+        # 还原基线（支持重复调用 = 换负载），再记下本次基线供下次还原
+        if self._payload_jid is not None and self._base_inertia is not None:
+            self.model.inertias[self._payload_jid] = self._base_inertia.copy()
+        self._payload_jid = jid
+        self._base_inertia = self.model.inertias[jid].copy()
+        self.model.inertias[jid] = (
+            self.model.inertias[jid] + pin.Inertia(m, com_joint, Ic_joint))
+
+    def set_payload(self, payload, frame: str = None):
+        """
+        运行时更换末端负载（抓手快换/换工件）。载荷变化不频繁，重入 O(nq) 可接受。
+
+        Args:
+            payload: 同构造参数；None 或 mass=0 = 卸除负载（还原基线惯量）
+            frame:   覆盖负载帧名（默认沿用实例的 `payload_frame`）
+        """
+        if frame is not None:
+            self.payload_frame = str(frame)
+        self.payload = normalize_payload(payload, frame=self.payload_frame)
+        if not self.available:
+            return
+        if self._payload_jid is not None and self._base_inertia is not None:
+            self.model.inertias[self._payload_jid] = self._base_inertia.copy()
+        if self.payload is not None and self.payload["mass"] > 0.0:
+            self._apply_payload(self.payload)
+        self.reset_smoothing()
+
+    def clear_payload(self):
+        """卸除负载，恢复 URDF 本体惯量"""
+        self.set_payload(None)
+
     def _apply_inertia_config(self, path: str):
         """
         加载标定后的惯量参数覆盖 URDF 理论值。
@@ -942,6 +1171,44 @@ def selftest() -> int:
     check("abs_limit 钳制公式", max(-lim, min(lim, val)) == 0.5, val)
     comp.abs_limit = None
 
+    # 4.5) 负载参数规范化（纯 numpy，与 pinocchio 无关）
+    pl_ok = normalize_payload({"mass": 0.5, "com": [0.0, 0.01, 0.05]})
+    check("normalize_payload 基本字段",
+          pl_ok["mass"] == 0.5 and pl_ok["com"] == [0.0, 0.01, 0.05]
+          and pl_ok["inertia"] == [0.0] * 6, pl_ok)
+    check("normalize_payload None → None", normalize_payload(None) is None)
+    check("normalize_payload mass=0 允许",
+          normalize_payload({"mass": 0.0})["mass"] == 0.0)
+    check("normalize_payload 默认 com=0",
+          normalize_payload({"mass": 1.0})["com"] == [0.0, 0.0, 0.0])
+    check("normalize_payload 6 元惯量（URDF 顺序）",
+          normalize_payload({"mass": 1.0, "inertia": [1, 2, 3, 4, 5, 6]})["inertia"]
+          == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    check("normalize_payload 3x3 惯量",
+          normalize_payload({"mass": 1.0,
+                             "inertia": [[1, 2, 3], [2, 4, 5], [3, 5, 6]]})["inertia"]
+          == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    check("normalize_payload dict 惯量",
+          normalize_payload({"mass": 1.0,
+                             "inertia": {"ixx": 1, "ixy": 2, "ixz": 3,
+                                         "iyy": 4, "iyz": 5, "izz": 6}})["inertia"]
+          == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    for _name, _bad in [
+        ("非 dict", [1, 2, 3]),
+        ("缺 mass", {"com": [0, 0, 0]}),
+        ("负 mass", {"mass": -1.0}),
+        ("nan mass", {"mass": float("nan")}),
+        ("com 长度错", {"mass": 1.0, "com": [0, 0]}),
+        ("com 非有限", {"mass": 1.0, "com": [0, 0, float("inf")]}),
+        ("惯量长度错", {"mass": 1.0, "inertia": [1, 2, 3]}),
+        ("惯量非对称", {"mass": 1.0, "inertia": [[1, 9, 0], [0, 1, 0], [0, 0, 1]]}),
+    ]:
+        try:
+            normalize_payload(_bad)
+            check("normalize_payload 拒绝 " + _name, False, "未抛错")
+        except GravityError:
+            check("normalize_payload 拒绝 " + _name, True)
+
     # 5) Pinocchio 可用性（有则做真实计算，无则跳过）
     real = GravityCompensator()
     print("  [INFO] pinocchio 可用：{}".format(PINOCCHIO_AVAILABLE))
@@ -988,6 +1255,86 @@ def selftest() -> int:
         # 6) 辨识器可用性
         ident = StaticGravityIdentifier(real)
         check("辨识器可用", ident.available, ident.available)
+
+        # 7) 负载：RNEA 增量 == 解析点质量力矩（独立交叉验证）
+        try:
+            from arm_control.teach_transform import load_kinematics
+            kin = load_kinematics()
+        except Exception as exc:  # noqa: BLE001
+            kin = None
+            print("  [INFO] 跳过解析交叉验证：{}".format(exc))
+
+        # 未知负载帧必须显式报错（不能静默不补偿）
+        try:
+            GravityCompensator(payload={"mass": 1.0}, payload_frame="no_such_frame")
+            check("未知负载帧抛错", False, "未抛错")
+        except GravityError:
+            check("未知负载帧抛错", True)
+
+        q_by_id = {1: 0.0, 2: -0.5, 3: 0.8, 4: 0.2, 5: -0.3}
+        base = real.compute(q_by_id, smooth=False)
+
+        mass, com = 0.8, [0.0, 0.0, 0.06]
+        load = GravityCompensator(payload={"mass": mass, "com": com})
+        check("带负载构造可用", load.available, load.load_error)
+        withpl = load.compute(q_by_id, smooth=False)
+
+        zero = GravityCompensator(payload={"mass": 0.0, "com": com})
+        zt = zero.compute(q_by_id, smooth=False)
+        check("mass=0 负载不改变力矩",
+              all(abs(zt[m] - base[m]) < 1e-12 for m in ARM_JOINT_IDS))
+
+        delta = {m: withpl[m] - base[m] for m in ARM_JOINT_IDS}
+        check("负载力矩非零（水平姿态下）",
+              any(abs(delta[m]) > 1e-4 for m in ARM_JOINT_IDS), delta)
+
+        # 对质量应严格线性（RNEA 的 CoM 与质量解耦）
+        load2 = GravityCompensator(payload={"mass": 2 * mass, "com": com})
+        d2 = {m: load2.compute(q_by_id, smooth=False)[m] - base[m]
+              for m in ARM_JOINT_IDS}
+        check("负载力矩对质量线性",
+              all(abs(d2[m] - 2 * delta[m]) < 1e-9 for m in ARM_JOINT_IDS),
+              (delta, d2))
+
+        if kin is not None:
+            q_deg = [math.degrees(q_by_id[m]) for m in ARM_JOINT_IDS]
+            ana = payload_torque_analytic(kin, q_deg, mass, com)
+            id_to_name = {1: "first_joint", 2: "second_joint", 3: "third_joint",
+                          4: "fourth_joint", 5: "fifth_joint"}
+            diffs = {m: abs(delta[m] - ana[id_to_name[m]])
+                     for m in ARM_JOINT_IDS if id_to_name[m] in ana}
+            check("RNEA 载荷力矩 == 解析点质量力矩（≤1e-6）",
+                  max(diffs.values()) < 1e-6, diffs)
+            # com 偏移必须影响结果（挡「com 被忽略」的回归）
+            off = GravityCompensator(payload={"mass": mass,
+                                              "com": [0.0, 0.05, 0.06]})
+            doff = {m: off.compute(q_by_id, smooth=False)[m] - base[m]
+                    for m in ARM_JOINT_IDS}
+            check("com 偏移改变载荷力矩",
+                  any(abs(doff[m] - delta[m]) > 1e-4 for m in ARM_JOINT_IDS),
+                  (delta, doff))
+
+        # set_payload / clear_payload 往返
+        sw = GravityCompensator()
+        sw.set_payload({"mass": mass, "com": com})
+        t_on = sw.compute(q_by_id, smooth=False)
+        check("set_payload 挂载生效",
+              all(abs(t_on[m] - withpl[m]) < 1e-12 for m in ARM_JOINT_IDS), t_on)
+        sw.set_payload({"mass": 0.3, "com": com})       # 换负载（先还原再叠加）
+        t_sw = sw.compute(q_by_id, smooth=False)
+        ref_sw = GravityCompensator(payload={"mass": 0.3, "com": com}).compute(
+            q_by_id, smooth=False)
+        check("set_payload 换负载 == 新构造",
+              all(abs(t_sw[m] - ref_sw[m]) < 1e-12 for m in ARM_JOINT_IDS),
+              (t_sw, ref_sw))
+        check("payload_summary 反映当前负载", "0.300kg" in sw.payload_summary(),
+              sw.payload_summary())
+        sw.clear_payload()
+        t_off = sw.compute(q_by_id, smooth=False)
+        check("clear_payload 还原基线",
+              all(abs(t_off[m] - base[m]) < 1e-12 for m in ARM_JOINT_IDS), t_off)
+        check("clear_payload 后 summary=无", sw.payload_summary() == "无",
+              sw.payload_summary())
     else:
         print("  [SKIP] pinocchio 不可用，跳过真实重力计算测试")
 
@@ -998,7 +1345,18 @@ def selftest() -> int:
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
-def cmd_check(mapping_path: str = None) -> int:
+def _load_payload_arg(spec: str):
+    """`--payload` 取值：JSON 字符串，或指向 .json 文件的路径"""
+    if not spec:
+        return None
+    txt = spec
+    if os.path.isfile(spec):
+        with open(spec, "r", encoding="utf-8") as f:
+            txt = f.read()
+    return json.loads(txt)
+
+
+def cmd_check(mapping_path: str = None, payload_spec: str = None) -> int:
     signs = zeros = scales = None
     mp = None
     if mapping_path:
@@ -1009,7 +1367,16 @@ def cmd_check(mapping_path: str = None) -> int:
             return 2
         signs, zeros, scales = mp["sign"], mp["m0"], mp["scale"]
 
-    comp = GravityCompensator(joint_signs=signs, zero_offset=zeros, tau_scale=scales)
+    payload = None
+    if payload_spec:
+        try:
+            payload = _load_payload_arg(payload_spec)
+        except (OSError, ValueError) as exc:
+            print("  ✗ 解析负载参数（--payload）失败：{}".format(exc))
+            return 2
+
+    comp = GravityCompensator(joint_signs=signs, zero_offset=zeros,
+                              tau_scale=scales, payload=payload)
     print("=" * 68)
     print("  重力补偿可用性检查")
     print("=" * 68)
@@ -1018,6 +1385,16 @@ def cmd_check(mapping_path: str = None) -> int:
     print("  URDF      : {}  ({})".format(
         comp.urdf_path, "存在" if os.path.isfile(comp.urdf_path) else "不存在"))
     print("  状态      : {}".format(comp.info()))
+
+    if payload and comp.available:
+        base_comp = GravityCompensator(joint_signs=signs, zero_offset=zeros,
+                                       tau_scale=scales)
+        qz = {mid: 0.0 for mid in ARM_JOINT_IDS}
+        withp = comp.compute(qz, smooth=False)
+        nop = base_comp.compute(qz, smooth=False)
+        print("  负载影响  : {}".format(" ".join(
+            "ID{}={:+.3f}".format(m, withp[m] - nop[m]) for m in ARM_JOINT_IDS)))
+        print("            （= 负载在零位姿态下新增的重力力矩，N·m）")
 
     if mp is None:
         print("\n  ⚠ 提醒：`joint_signs` / `zero_offset` 目前是**占位值**（全 +1 / 全 0）。")
@@ -1095,6 +1472,9 @@ def parse_args(argv=None):
     p.add_argument("--inertia", default=None, help="标定后惯量 YAML")
     p.add_argument("--mapping", default=None,
                    help="sign_identify --solve --out 生成的辨识结果 JSON（sign + m0）")
+    p.add_argument("--payload", default=None,
+                   help="末端负载 JSON（字符串或 .json 文件路径），"
+                        "如 '{\"mass\":0.5,\"com\":[0,0,0.05]}'（报告 P10 负载管理）")
     p.add_argument("--selftest", action="store_true", help="离线自检")
     return p.parse_args(argv)
 
@@ -1110,7 +1490,7 @@ def main(argv=None) -> int:
         return selftest()
 
     if args.check or not (args.probe):
-        rc = cmd_check(args.mapping)
+        rc = cmd_check(args.mapping, args.payload)
         if args.probe:
             return rc
         return rc

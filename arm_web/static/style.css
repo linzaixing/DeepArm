@@ -100,21 +100,64 @@ body { padding-bottom: 24px; }
 }
 
 /* ---------------- 布局 ---------------- */
+/* 2026-10-15：按用户要求「整体编排紧凑」，间距/内边距统一收一档（14 → 10/12）。 */
+/* 2026-10-15 用户第 7 轮：三张顶卡（连接配置 / 相机+仿真 / 手柄）**高度保持一致**。
+   实现方式 = 三卡成为 `.layout` 的**直接子元素**、共用第 1 行栅格 + 栅格默认 `align-items: stretch`
+   （**刻意不再写 `align-items: start`**）。
+   ⚠️ 历史上「共用栅格行 → 547px 空洞」的真凶其实是 `align-items: start`（卡片顶对齐、各按自然高度，
+   矮卡下方留空）；共用栅格行本身正是实现等高所需的机制，不是空洞的原因。
+   栅格两行：
+     第 1 行  cfg(380) │ cam(1fr) │ gp(300)      ← 三卡等高，行高 = 最高的连接配置卡
+     第 2 行  voice(380) │ joint(跨中、右两列)
+   「示教 / 轨迹」两卡已搬出本栅格，见下方 `.bottom-grid`。 */
 .layout {
   display: grid;
-  grid-template-columns: 320px minmax(0, 1fr) 340px;
-  gap: 14px;
-  padding: 14px;
-  align-items: start;
+  grid-template-columns: 380px minmax(0, 1fr) 340px;
+  grid-template-areas:
+    "cfg    cam    gp"
+    "voice  joint  joint";
+  gap: 10px;
+  padding: 10px;
 }
-.sidebar { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.layout > .cfg-card   { grid-area: cfg; }
+.layout > .cam-card   { grid-area: cam; }
+.layout > .gp-card    { grid-area: gp; }
+.layout > .voice-card { grid-area: voice; }
+.layout > .joint-card { grid-area: joint; }
+
+/* 顶行等高后，卡片内部必须「自己吃掉」多出来的高度，否则底部会留大片空白（用户第 3 轮抱怨过空白区域）。
+   ① 相机卡（被拉到 860px）：`.cam-sim-split` 撑满 ⇒ 3D 仿真视窗顺势变大（纯收益）；
+      两个 16:9 pane 在左列**垂直居中**（只让容器变高，pane 绝不拉伸变形）。 */
+.cam-card { display: flex; flex-direction: column; }
+.cam-card .cam-sim-split { flex: 1 1 auto; }
+.cam-card .camera-box.stacked { margin-top: auto; margin-bottom: auto; }
+
+/* ② 手柄卡（300px 栏）：四格并排每格仅 ~66px ⇒「关节（正运动学）」「夹爪 ID6 实测 / 目标」必折行，
+   故一律 2×2；按键对照表用 space-evenly 把行摊开来填满多出的高度。 */
+.gp-card { display: flex; flex-direction: column; }
+.gp-card .stat-grid.cols4 { grid-template-columns: repeat(2, minmax(0,1fr)); }
+.gp-card .gp-mapping { flex: 1 1 auto; align-content: space-evenly; }
+
+/* ③ 语音卡（第 2 行左列，被关节卡 976px 撑高）：把语音日志区撑开吸收多出的高度（日志变大是纯收益）。 */
+.voice-card { display: flex; flex-direction: column; }
+.voice-card .ai-log { flex: 1 1 auto; max-height: none; }
+
+/* 示教 / 轨迹规划：**并列两列**（2026-10-15 用户第 7 轮）。
+   放在 `</main>` 之后、`.layout` 栅格之外 ⇒ 两卡各约 612px、同一 y 真正并排
+   （300px 右栏里并排放不下两张卡：各只剩约 145px）。 */
+.bottom-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  padding: 0 10px 10px;
+  align-items: start;      /* 只要求「并列」⇒ 两卡各自自然高度，不强行等高 */
+}
 
 .card {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 14px;
+  padding: 12px;
 }
 .card h3 { margin: 0 0 10px; font-size: 14px; }
 .card h4 { margin: 0; font-size: 12px; color: var(--text-dim); font-weight: 600; }
@@ -207,6 +250,10 @@ label input[type="radio"], label input[type="checkbox"] {
 
 /* ---------------- 状态网格 ---------------- */
 .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+/* 2026-10-15：手柄卡的状态格改用一格四列（原来三个独立 stat-grid 各占一行，大量留白）。
+   四列后格子变窄，"关节（正运动学）"这类 9 字词在 16px 下会折行 ⇒ 压到 13px 单行可容。 */
+.stat-grid.cols4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.stat-grid.cols4 .stat b { font-size: 13px; }
 .stat {
   background: var(--bg-soft);
   border: 1px solid var(--border);
@@ -241,8 +288,42 @@ label input[type="radio"], label input[type="checkbox"] {
 .alert-line.error { color: #fca5a5; }
 .alert-empty { color: #4b5563; }
 
+/* ---------------- 告警 / 错误：页面最上方一整行（横向排布 + 换行，2026-10-15 第 7 轮） ----------------
+   放在 `.layout` 栅格**之外**，自己铺满整页宽度；左端固定「标题 + 清空」，右端是告警条目区。
+   （它整行横跨页面、不参与 `.layout` 的三列分区；`</main>` 之后的 `.bottom-grid`（示教/轨迹并列）同理。） */
+.alert-bar {
+  display: flex;
+  align-items: flex-start;   /* 列表变高后标题靠上，而不是被垂直居中 */
+  gap: 12px;
+  margin: 10px 0 0;          /* 2026-10-15 第 7 轮：用户要求「宽度加宽」⇒ 去掉左右各 10px 边距，铺满整页宽 */
+  padding: 8px 12px;
+}
+.alert-bar-head { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.alert-bar-head h3 { margin: 0; }
+/* 2026-10-15 用户第 7 轮：要求「高度扩大三倍」（整条 56px → ~168px）+「现在能容纳的空间太少了」。
+   原来是单行横向滚动 ⇒ 一次只看得到几条；现在改成**换行排布**（仍从左往右横向流动，宽度不够就折行），
+   152px 高（+ 上下 padding 8×2 = 整条 168px）一次能看到 3~4 行、十几条。
+   ⚠️ 换行后新条目落在**底行** ⇒ app.js::alertLog 的滚动已同步改回 `scrollTop`。 */
+.alert-bar .alert-list {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 152px;             /* 56px（原整条高）× 3 ≈ 168px ⇒ 列表高 = 168 − 8×2 padding */
+  display: flex;
+  flex-direction: row;       /* 保留横向排布；宽度不够就折行 */
+  flex-wrap: wrap;
+  align-items: flex-start;
+  align-content: flex-start;
+  gap: 3px 16px;
+  padding: 6px 8px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.alert-bar .alert-line { flex: 0 0 auto; white-space: nowrap; word-break: normal; }
+
 /* ---------------- 关节列表 ---------------- */
-.joint-list { display: flex; flex-direction: column; gap: 10px; }
+/* 2026-10-15：整块「状态栏」按用户要求整体收小一档（间距/内边距/字号同步缩），
+   5 个关节行摞起来不再占满整屏。 */
+.joint-list { display: flex; flex-direction: column; gap: 8px; }
 .empty-hint { color: #4b5563; font-size: 13px; padding: 12px 4px; }
 
 .joint-row {
@@ -250,7 +331,7 @@ label input[type="radio"], label input[type="checkbox"] {
   border: 1px solid var(--border);
   border-left: 3px solid var(--accent);
   border-radius: 8px;
-  padding: 10px 12px;
+  padding: 7px 10px;
   outline: none;
 }
 .joint-row:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.2); }
@@ -264,25 +345,32 @@ label input[type="radio"], label input[type="checkbox"] {
 .joint-metrics {
   display: grid;
   grid-template-columns: repeat(6, 1fr);
-  gap: 6px;
-  margin: 8px 0;
+  gap: 5px;
+  margin: 6px 0;
 }
 .metric {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 5px 7px;
+  padding: 4px 6px;
   display: flex;
   flex-direction: column;
   min-width: 0;
 }
 .metric span { font-size: 10px; color: var(--text-dim); }
-.metric b { font-size: 14px; font-family: var(--mono); color: var(--accent); font-weight: 600; }
+.metric b { font-size: 13px; font-family: var(--mono); color: var(--accent); font-weight: 600; }
 .metric b.neg { color: #fca5a5; }
 .metric.big b { font-size: 20px; }
 .grip-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 
-.joint-ctrl { display: flex; align-items: center; gap: 12px; }
+/* 合并卡（2026-10-15）：原「夹爪（ID6）」独立卡并入关节卡，中间用分隔线断开 */
+.card h3.sub-head {
+  margin: 14px 0 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.joint-ctrl { display: flex; align-items: center; gap: 10px; }
 .j-slider { flex: 1; accent-color: var(--accent); min-width: 120px; }
 .jog-btns { display: flex; gap: 4px; flex: 0 0 auto; }
 .jog-btns .btn-mini { min-width: 46px; font-family: var(--mono); }
@@ -327,17 +415,71 @@ label input[type="radio"], label input[type="checkbox"] {
   padding: 8px;
   aspect-ratio: auto;      /* 由两侧 pane 决定高度 */
 }
-.camera-box.dual .cam-pane {
+.camera-box .cam-pane {
   position: relative;      /* 叠加层 / 占位 / 角标都以本路画面为基准 */
-  aspect-ratio: 4 / 3;
+  aspect-ratio: 16 / 9;    /* 2026-10-15：两路相机统一 16:9（用户要求） */
   background: var(--bg-deep);
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow: hidden;
 }
-.camera-box.dual .cam-pane img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.camera-box .cam-pane img { width: 100%; height: 100%; object-fit: cover; display: block; }
 /* 双路时高度上限比单路低（并排后每个 pane 更窄），避免把关节面板挤出屏幕 */
 .camera-box.in-main.dual { max-width: 860px; max-height: 300px; }
+
+/* ---- 相机 + 仿真合并卡（2026-10-14）：左列两路相机上下堆叠 / 右列 3D 仿真 ---- */
+.cam-sim-split {
+  display: grid;
+  /* 2026-10-15：相机列与仿真列改**等分**（原 0.9fr/1.1fr）。视觉检测/抓拍整块搬走后
+     相机卡只剩画面，把左列放大 ⇒ 两路相机 pane 明显变大、左右也不再有宽窄落差。
+     （相机列宽 = 两路 16:9 pane 的高度来源，所以这一列越宽、卡片越高。） */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  /* ⚠️ 这里**不能**给固定高度：一旦容器高度被锁死，行高就定死，
+     pane 上的 `aspect-ratio` 会被忽略（改 16:9 最容易踩的坑）。
+     行高改由内容决定 —— 左列＝两个 16:9 pane 的高度，右列仿真自动拉伸跟齐
+     （sim_view.js 有 ResizeObserver，会自己适配画布尺寸）。 */
+  height: auto;
+}
+.cam-col, .sim-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+/* 相机箱在合并卡里改为「上下堆叠」：行高 auto ⇒ 由两个 16:9 pane 自己定高 */
+.camera-box.stacked {
+  display: grid;
+  grid-template-rows: auto auto;
+  gap: 8px;
+  padding: 8px;
+  aspect-ratio: auto;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  flex: 0 0 auto;          /* 高度由 pane 决定，不再被 flex 拉伸 */
+}
+.camera-box.stacked .cam-pane { min-height: 0; }   /* 两路均为 16:9（继承基础规则） */
+/* 仿真箱在分栏右列撑满高度（canvas 由 sim_view.js 的 ResizeObserver 自适应） */
+.cam-sim-split .sim-view-box {
+  max-width: none;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  flex: 1 1 auto;
+}
+@media (max-width: 980px) {
+  /* 窄屏：分栏改上下（相机在上、仿真在下） */
+  .cam-sim-split { grid-template-columns: 1fr; height: auto; }
+  /* 单列时若仍上下叠两个 16:9，光相机就要占掉两个多屏高 → 改并排（各自仍是 16:9） */
+  .camera-box.stacked {
+    grid-template-rows: auto;
+    grid-template-columns: 1fr 1fr;
+    flex: 0 0 auto;
+  }
+  .cam-sim-split .sim-view-box { height: 320px; flex: 0 0 auto; }
+}
 .cam-tag {
   position: absolute;
   left: 6px;
@@ -352,6 +494,7 @@ label input[type="radio"], label input[type="checkbox"] {
 }
 @media (max-width: 720px) {
   .camera-box.dual { grid-template-columns: 1fr; }   /* 窄屏（手机）改为上下堆叠 */
+  .stat-grid.cols4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .cam-placeholder {
   position: absolute;
@@ -365,6 +508,41 @@ label input[type="radio"], label input[type="checkbox"] {
   text-align: center;
 }
 .hidden { display: none !important; }
+/* 2026-10-15：`hidden` 属性只被 UA 的 `[hidden]{display:none}` 兜底，作者样式里任何
+   `display: xxx` 都比它特异性高 ⇒ 属性形同虚设。#tempBanner（.temp-banner{display:flex}）
+   就因此长期常驻显示成一条空的红色横条。统一加一条兜底规则（与 .hidden 同款 !important）。 */
+[hidden] { display: none !important; }
+
+/* ---------------- 仿真窗口（URDF 3D） ---------------- */
+/* 与相机箱同宽的中栏卡片；画布铺满容器，拖拽/滚轮由 sim_view.js 接管 */
+.sim-view-box {
+  position: relative;
+  width: 100%;
+  max-width: 860px;
+  height: 320px;
+  margin: 0 auto;
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.sim-view-box canvas { display: block; }
+.sim-view-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  font-size: 14px;
+  padding: 12px;
+  text-align: center;
+  pointer-events: none;
+}
+/* sim_view.js 在模型就绪后设 `hintEl.hidden = true`；但 .sim-view-hint 的
+   `display:flex` 优先级高于 UA 的 `[hidden]{display:none}`，会让提示永久盖在
+   3D 视窗上 —— 这里显式补一条，确保就绪后提示消失 */
+.sim-view-hint[hidden] { display: none; }
 
 /* ---------------- 视觉检测叠加层 ---------------- */
 .vision-overlay {
@@ -461,9 +639,18 @@ label input[type="radio"], label input[type="checkbox"] {
 .traj-meta { font-size: 11px; color: var(--text-dim); font-family: var(--mono); }
 
 /* ---------------- 手柄调试 ---------------- */
-.gp-mapping { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
-.gp-row { font-size: 12px; color: var(--text-dim); }
-.gp-row b { color: var(--accent); display: inline-block; min-width: 56px; font-family: var(--mono); }
+/* 2026-10-15：按键对照表原来 15 行单列、占掉整屏（用户：「占的空间太大了、
+   空白区域尽量删减掉」）→ 改成两列网格 + 字号 11px；两条长说明（笛卡尔/RCM）
+   用 .gp-wide 跨两列。 */
+.gp-mapping {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px 16px;
+  margin-top: 8px;
+}
+.gp-row { font-size: 11px; color: var(--text-dim); line-height: 1.45; }
+.gp-row b { color: var(--accent); display: inline-block; min-width: 50px; font-family: var(--mono); font-size: 11px; }
+.gp-row.gp-wide { grid-column: 1 / -1; }
 .gp-debug {
   margin-top: 10px;
   background: var(--bg-deep);
@@ -506,15 +693,33 @@ label input[type="radio"], label input[type="checkbox"] {
 .dbg-line.tx { color: #a5f3fc; }
 .dbg-line.rx { color: #bbf7d0; }
 
-/* ---------------- 响应式 ---------------- */
+/* ---------------- 响应式（2026-10-15 第 7 轮：栅格改 grid-template-areas 后按区域重排） ---------------- */
 @media (max-width: 1400px) {
-  .layout { grid-template-columns: 300px minmax(0, 1fr); }
-  .sidebar.right { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; }
-  .sidebar.right > .card { flex: 1; min-width: 300px; }
+  /* 仍保留三栏（顶行三卡继续等高），只把右栏从 340px 收窄到 300px */
+  .layout { grid-template-columns: 380px minmax(0, 1fr) 300px; }
+}
+@media (max-width: 1180px) {
+  /* 两栏：第 1 行「连接配置 | 相机」；第 2 行「手柄 | 语音」；关节卡整行放到最后 */
+  .layout {
+    grid-template-columns: 300px minmax(0, 1fr);
+    grid-template-areas:
+      "cfg    cam"
+      "gp     voice"
+      "joint  joint";
+  }
 }
 @media (max-width: 980px) {
-  .layout { grid-template-columns: 1fr; }
-  .sidebar.right { flex-direction: column; }
+  /* 单列：按 DOM 顺序堆叠 —— 连接配置 → 相机/仿真 → 手柄 → 语音 → 关节 → 示教/轨迹 */
+  .layout {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "cfg"
+      "cam"
+      "gp"
+      "voice"
+      "joint";
+  }
+  .bottom-grid { grid-template-columns: 1fr; }
   .joint-metrics { grid-template-columns: repeat(3, 1fr); }
   .joint-ctrl { flex-direction: column; align-items: stretch; }
   .topbar { flex-wrap: wrap; }

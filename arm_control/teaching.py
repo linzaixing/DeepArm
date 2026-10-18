@@ -169,6 +169,174 @@ def resample_trajectory(traj: dict, rate: float = 100.0, smooth: bool = False) -
     return out
 
 
+def _max_derivatives(samples: list) -> list:
+    """由**等间隔**样本有限差分估计各关节的 |v|max / |a|max / |j|max（rad/s、rad/s²、rad/s³）。"""
+    n = len(samples)
+    if n < 2:
+        return [0.0, 0.0, 0.0]
+    ts = [float(s["t"]) for s in samples]
+    dt = (ts[-1] - ts[0]) / (n - 1)
+    if dt <= 0:
+        return [0.0, 0.0, 0.0]
+    nq = len(samples[0]["q"])
+    cols = [[float(s["q"][j]) for s in samples] for j in range(nq)]
+    vmax = amax = jmax = 0.0
+    for col in cols:
+        for i in range(n - 1):
+            vmax = max(vmax, abs(col[i + 1] - col[i]) / dt)
+        for i in range(n - 2):
+            amax = max(amax, abs(col[i + 2] - 2 * col[i + 1] + col[i]) / (dt * dt))
+        for i in range(n - 3):
+            jmax = max(jmax, abs(col[i + 3] - 3 * col[i + 2] + 3 * col[i + 1] - col[i])
+                       / (dt ** 3))
+    return [vmax, amax, jmax]
+
+
+def _build_samples(ts, cols, t0, span, factor, rate, interp) -> list:
+    """
+    在样条路径上按固定 `rate` 采样为稠密样本。`factor`（≥1）把时间轴整体拉长：
+    输出第 k 帧 t=span·k/(n−1)，对应样条源时间 t0 + t/factor —— 因
+    `span = (t1−t0)·factor`，路径**几何形状不变**（只是被放慢 factor 倍），
+    故过点性质保持，仅 v/a/j 按 1/factor、1/factor²、1/factor³ 下降。
+    """
+    nq = len(cols)
+    n = max(2, int(round(span * float(rate))) + 1)
+    out = []
+    for k in range(n):
+        t = span * k / (n - 1)
+        ts_src = t0 + t / float(factor)
+        out.append({
+            "t": round(t, 5),
+            "q": [round(interp(ts, cols[j], ts_src), 6) for j in range(nq)],
+        })
+    return out
+
+
+def plan_trajectory(waypoints, ids=None, rate: float = 100.0,
+                    cruise_speed: float = 0.5, smooth: bool = True,
+                    notes: str = "", markers: list = None,
+                    accel_limit: float = None, jerk_limit: float = None,
+                    collision_checker=None, collision_strict: bool = False) -> dict:
+    """
+    **关节空间途经点轨迹规划**：给定若干途经点（关节角 rad），自动生成一条带时间轴
+    的平滑轨迹 —— 与拖动示教**同一 JSON schema**，因此可直接 `save()` / 网页回放。
+
+    与「示教」的区别：示教是**人手拖出来的连续采样**（时间轴来自墙钟）；本函数是
+    「用户只标了几个点 → 自动补齐中间路径与时间轴」，即所谓**自动规划路线**。
+
+    规划策略：
+      1. **段时长**：每段用时 = `max|Δq| / cruise_speed`（cruise = 巡航角速度 rad/s），
+         即保证任一关节的**峰值速度 ≈ cruise_speed**；下限 0.1 s 防止墙钟过短。
+      2. **时间轴**：各段时长累加 → 途经点时间戳 `t_k`。
+      3. **路径平滑**：`smooth=True` 用 Catmull-Rom（C1 连续、**过全部途经点**，
+         拐点可能轻微过冲）；`False` 用线性（无过冲，但角点不圆滑）。
+         —— 无论哪种，下发时仍由 `SafetyLimiter` 增量钳制兜底，不会猛冲。
+      4. **重采样**：在固定 `rate` 上重采样为稠密样本（回放按固定频率逐帧下发）。
+      5. **加速度/加加速度受限**（可选）：若给了 `accel_limit`/`jerk_limit`，则在
+         **保持几何路径不变**的前提下整体放慢时间轴（`factor` 倍）使有限差分估计出的
+         各关节 |a|max、|j|max 落回上限内（充分条件，非时间最优）。放慢后过点性质、
+         `rate` 口径均不变，仅运动变慢；实际达到的 v/a/j 峰值写入 `dynamics` 便于审计。
+
+    Args:
+        waypoints: 途经点列表，每项为 `[q0, q1, ...]`（rad）或含 "q" 的 dict
+        ids:       关节 ID 列表（写入轨迹 `ids`；默认臂关节 1–5）
+        rate:      重采样频率 Hz
+        cruise_speed: 巡航速度 rad/s（越大越快）
+        smooth:    是否用 Catmull-Rom 平滑
+        notes:     备注（写入轨迹 notes）
+        markers:   额外标记（会与自动生成的「途经点」标记合并）
+        accel_limit: 关节加速度上限 rad/s²（None=不限；给出则整体放慢以满足）
+        jerk_limit:  关节加加速度上限 rad/s³（None=不限）
+
+    Returns:
+        轨迹 dict（version/created/rate/ids/unit/notes/markers/samples[/dynamics]）
+    """
+    pts, labels = [], []
+    for w in (waypoints or []):
+        if isinstance(w, dict):
+            q = w.get("q") or []
+            labels.append(str(w.get("label", "") or ""))
+        else:
+            q = w
+            labels.append("")
+        q = [float(x) for x in q]
+        if q:
+            pts.append(q)
+    if len(pts) < 2:
+        raise TeachError("轨迹规划至少需要 2 个途经点（当前 {}）".format(len(pts)))
+    nq = len(pts[0])
+    for i, p in enumerate(pts):
+        if len(p) != nq:
+            raise TeachError("途经点 {} 维数与首点不一致（{} != {}）".format(i, len(p), nq))
+
+    _rate = max(1.0, float(rate))
+    _v = max(1e-3, float(cruise_speed))
+    ts = [0.0]
+    for i in range(1, len(pts)):
+        dmax = max(abs(pts[i][j] - pts[i - 1][j]) for j in range(nq))
+        ts.append(ts[-1] + max(0.1, dmax / _v))
+
+    cols = [[p[j] for p in pts] for j in range(nq)]
+    interp = _interp_catmull if smooth else _interp_linear
+    t0, t1 = ts[0], ts[-1]
+
+    # 速度/加速度/加加速度受限：先按 cruise_speed 采样（峰值速度 ≈ cruise）测出 a/j 峰值，
+    # 若超过 accel_limit / jerk_limit，则把时间轴**整体放慢** factor 倍（路径几何不变、
+    # 过点保持）：v→v/factor、a→a/factor²、j→j/factor³（充分条件，非时间最优）。
+    factor = 1.0
+    if (accel_limit and float(accel_limit) > 0) or (jerk_limit and float(jerk_limit) > 0):
+        base = _build_samples(ts, cols, t0, t1 - t0, 1.0, _rate, interp)
+        _vmax, _amax, _jmax = _max_derivatives(base)
+        if accel_limit and float(accel_limit) > 0:
+            factor = max(factor, math.sqrt(_amax / float(accel_limit)))
+        if jerk_limit and float(jerk_limit) > 0:
+            factor = max(factor, (_jmax / float(jerk_limit)) ** (1.0 / 3.0))
+        factor = max(1.0, factor)
+
+    samples = _build_samples(ts, cols, t0, (t1 - t0) * factor, factor, _rate, interp)
+
+    dynamics = None
+    if factor > 1.0 or accel_limit or jerk_limit:
+        v2, a2, j2 = _max_derivatives(samples)
+        dynamics = {
+            "accel_limit": float(accel_limit) if accel_limit else None,
+            "jerk_limit": float(jerk_limit) if jerk_limit else None,
+            "time_scale": round(factor, 4),
+            "max_vel": round(v2, 4),
+            "max_accel": round(a2, 4),
+            "max_jerk": round(j2, 4),
+        }
+
+    def _scale_t(t):
+        return round((t - t0) * (dynamics["time_scale"] if dynamics else 1.0), 5)
+
+    mk = [{"t": _scale_t(ts[i]),
+           "label": labels[i] or "途经点{}".format(i + 1)}
+          for i in range(len(pts))]
+    if markers:
+        mk.extend(markers)
+
+    out = {
+        "version": TRAJ_VERSION,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "rate": _rate,
+        "ids": list(ids) if ids else list(DEFAULT_TEACH_IDS),
+        "unit": "rad",
+        "notes": notes or "轨迹规划（{} 途经点）".format(len(pts)),
+        "markers": mk,
+        "samples": samples,
+    }
+    if dynamics:
+        out["dynamics"] = dynamics
+    if collision_checker is not None:
+        res = collision_checker.validate_trajectory(out)
+        out["collision"] = res
+        if collision_strict and res.get("collision"):
+            raise TeachError("规划轨迹存在自碰撞风险（clearance {} < margin，最差位形 {}）".format(
+                res.get("min_clearance"), res.get("worst_index")))
+    return out
+
+
 # --------------------------------------------------------------------------
 # 拖动示教
 # --------------------------------------------------------------------------
@@ -193,6 +361,7 @@ class DragTeacher:
         kd_alpha: float = 0.2,
         out_dir: str = None,
         verbose: bool = True,
+        on_tick=None,
     ):
         self.arm = arm
         self.gravity = gravity
@@ -222,6 +391,9 @@ class DragTeacher:
         self._last_sample_t = -1e9
         self._lock = threading.Lock()
         self._warnings = []
+        #: 每帧回调（可选）：`on_tick(teacher)`，供上层落盘逐帧黑匣子。
+        #: 由采样线程调用，**必须自己保证快、不抛、不阻塞**（异常在此吞掉）。
+        self._on_tick = on_tick
 
     # ---- 查询 ----
     @property
@@ -374,6 +546,15 @@ class DragTeacher:
             else:
                 next_t = time.perf_counter()
 
+    def _notify_tick(self):
+        """逐帧回调（黑匣子）。**吞掉所有异常**：记录失败绝不能拖垮示教控制环。"""
+        if self._on_tick is None:
+            return
+        try:
+            self._on_tick(self)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _tick(self):
         fb = self.arm.get_feedback()
 
@@ -386,24 +567,30 @@ class DragTeacher:
                 self.kd_v_ref, self.kd_alpha)
             self.arm.set_gains(mid, 0.0, self._kd[mid])
 
-        # 2) 记录
-        if self.state != TeachState.RECORDING:
-            return
-        now = time.time() - self._t0
-        if now - self._last_sample_t < 1.0 / self.rate:
-            return
-        self._last_sample_t = now
-
-        q, v, tau = [], [], []
-        for mid in self.record_ids:
-            f = fb.get(mid)
-            if not f or f.get("position_rad") is None:
-                return  # 反馈缺失，本帧丢弃
-            q.append(f["position_rad"])
-            v.append(f.get("velocity_rad_s") or 0.0)
-            tau.append(f.get("torque_nm") or 0.0)
-        with self._lock:
-            self.samples.append({"t": round(now, 5), "q": q, "v": v, "tau": tau})
+        # 逐帧回调放在**所有分支都会经过**的地方：不只是 RECORDING ——
+        # 「示教期间被别的模块抢走运动权限」这类事故恰好发生在 READY/PAUSED 窗口。
+        try:
+            # 2) 记录
+            if self.state == TeachState.RECORDING:
+                now = time.time() - self._t0
+                if now - self._last_sample_t >= 1.0 / self.rate:
+                    self._last_sample_t = now
+                    q, v, tau = [], [], []
+                    ok = True
+                    for mid in self.record_ids:
+                        f = fb.get(mid)
+                        if not f or f.get("position_rad") is None:
+                            ok = False  # 反馈缺失，本帧丢弃
+                            break
+                        q.append(f["position_rad"])
+                        v.append(f.get("velocity_rad_s") or 0.0)
+                        tau.append(f.get("torque_nm") or 0.0)
+                    if ok:
+                        with self._lock:
+                            self.samples.append(
+                                {"t": round(now, 5), "q": q, "v": v, "tau": tau})
+        finally:
+            self._notify_tick()
 
     # ---- 轨迹 ----
     def trajectory(self) -> dict:
@@ -601,6 +788,32 @@ def selftest() -> int:
 
     # 8) 默认示教关节不含夹爪
     check("默认示教关节不含 ID6", 6 not in DEFAULT_TEACH_IDS, DEFAULT_TEACH_IDS)
+
+    # 9) 轨迹规划的加速度/加加速度受限
+    wp2 = [[0.0, 0.0], [1.0, 1.0]]
+    t_free = plan_trajectory(wp2, rate=100.0, cruise_speed=1.0, smooth=False)
+    v_free, _, _ = _max_derivatives(t_free["samples"])
+    check("规划: 峰值速度≈巡航", abs(v_free - 1.0) < 0.05, v_free)
+    check("规划: 无限制时不附 dynamics", "dynamics" not in t_free)
+
+    # 往复路径（方向反转）→ 存在真实加速度，用低上限强制放慢
+    wp3 = [[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]]
+    t_lim = plan_trajectory(wp3, rate=100.0, cruise_speed=1.5, smooth=True,
+                            accel_limit=0.5, jerk_limit=3.0)
+    check("规划: 附 dynamics", "dynamics" in t_lim)
+    check("规划: 时间轴被放慢", t_lim["dynamics"]["time_scale"] > 1.0,
+          t_lim["dynamics"]["time_scale"])
+    check("规划: 加速度≤限", t_lim["dynamics"]["max_accel"] <= 0.5 * 1.05,
+          t_lim["dynamics"]["max_accel"])
+    check("规划: 加加速度≤限", t_lim["dynamics"]["max_jerk"] <= 3.0 * 1.05,
+          t_lim["dynamics"]["max_jerk"])
+    check("规划: rate 口径不变", t_lim["rate"] == t_free["rate"], t_lim["rate"])
+    check("规划: 受限后过起末点",
+          abs(t_lim["samples"][0]["q"][0]) < 1e-6
+          and abs(t_lim["samples"][-1]["q"][0]) < 1e-3,
+          (t_lim["samples"][0]["q"][0], t_lim["samples"][-1]["q"][0]))
+    check("规划: 受限后仍过中间途经点",
+          any(abs(s["q"][0] - 1.0) < 1e-3 for s in t_lim["samples"]))
 
     print("\n  结果：{} 失败".format(len(failures)))
     return 0 if not failures else 1
