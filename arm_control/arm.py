@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
@@ -35,6 +36,7 @@ if __package__ in (None, ""):  # 支持直接运行本文件
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from arm_control.protocol import (
         CommType,
+        ModeState,
         ParamIndex,
         encode_torque,
         parse_feedback,
@@ -46,6 +48,7 @@ if __package__ in (None, ""):  # 支持直接运行本文件
 else:
     from .protocol import (
         CommType,
+        ModeState,
         ParamIndex,
         encode_torque,
         parse_feedback,
@@ -104,6 +107,11 @@ class Arm:
             raise ArmError("关节 {} 缺少 MIT 量程配置（params_map）".format(missing))
 
         self._lock = threading.Lock()
+        self._startup_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._cancel_enable = threading.Event()
+        self._stop_unconfirmed = False
+        self._stop_requested = False
         self._targets = {}
         self._gains = {}
 
@@ -113,6 +121,7 @@ class Arm:
         self._last_heartbeat = 0.0
 
         self._feedback = {}
+        self._feedback_time = {}
         self._issues = {}
         self._comm_fail = {}
         self._errors = []
@@ -158,6 +167,15 @@ class Arm:
                 return dict(self._feedback)
             return self._feedback.get(int(mid))
 
+    def fresh_positions(self, ids, max_age=0.25):
+        """Return only current healthy positions, never commanded targets."""
+        now = time.monotonic()
+        with self._lock:
+            return {mid: self._feedback[mid]["position_rad"] for mid in ids
+                    if mid in self._feedback and not self._issues.get(mid)
+                    and not self._comm_fail.get(mid)
+                    and now - self._feedback_time.get(mid, -math.inf) <= max_age}
+
     def get_issues(self, mid=None):
         """最近一次反馈检查发现的问题"""
         with self._lock:
@@ -196,6 +214,14 @@ class Arm:
     @property
     def is_enabled(self) -> bool:
         return self._enabled
+
+    @property
+    def stop_state(self) -> str:
+        if self._stop_unconfirmed:
+            return "unconfirmed"
+        if self._stop_requested and not self._enabled:
+            return "requested"  # the write path does not verify drive feedback
+        return "idle"
 
     @property
     def is_running(self) -> bool:
@@ -360,7 +386,10 @@ class Arm:
                 self._record_error("参考系探测 ID{} 失败：{}".format(mid, exc))
                 continue
             fb = self._parse_feedback(resp, mid) if resp is not None else None
-            if fb and fb.get("position_rad") is not None:
+            if (fb and fb.get("position_rad") is not None
+                    and math.isfinite(float(fb["position_rad"])) and not fb.get("fault_code")
+                    and (fb.get("temperature_c") is None or fb["temperature_c"] <= self.limiter.limit_of(mid).temp_max)
+                    and fb.get("mode_state") == ModeState.MOTOR):
                 out[mid] = float(fb["position_rad"])
         if verbose:
             print("[probe] 零力矩探测（kp=0 kd={}）取得 {} 个关节的连续位置".format(
@@ -384,6 +413,18 @@ class Arm:
     def enable(self, ids=None, kp: float = 30.0, kd: float = 1.0,
                settle: float = 0.2, verbose: bool = True,
                ref_probe: bool = True) -> dict:
+        if not self._startup_lock.acquire(blocking=False):
+            raise ArmError("[ALREADY_ENABLED] 正在使能，拒绝并发启动")
+        try:
+            with self._lifecycle_lock:
+                if self._stop_unconfirmed:
+                    raise ArmError("[STOP_UNCONFIRMED] 上次失能发送失败，核实设备状态后重新连接")
+                self._cancel_enable.clear()
+            return self._enable(ids, kp, kd, settle, verbose, ref_probe)
+        finally:
+            self._startup_lock.release()
+
+    def _enable(self, ids, kp, kd, settle, verbose, ref_probe):
         """
         使能关节并启动控制循环。
 
@@ -404,39 +445,58 @@ class Arm:
             {mid: 基准位置（rad，运控帧连续量）}
         """
         ids = list(ids) if ids else list(self.ids)
+        if self._enabled or self._running or (self._thread and self._thread.is_alive()):
+            raise ArmError("[ALREADY_ENABLED] 控制循环尚未停止")
+        if not all(math.isfinite(float(v)) and float(v) >= 0.0 for v in (kp, kd, settle)):
+            raise ArmError("[STARTUP_SETTINGS] kp、kd 和等待时间必须是有限非负数")
         for mid in ids:
             self.limiter.limit_of(mid)
+        if not ref_probe and any(not self.limiter.limit_of(mid).relative_window for mid in ids):
+            raise ArmError("[STARTUP_FEEDBACK] 绝对限位必须用连续位置对齐")
 
         if verbose:
             print("[enable] 读取实测位置 ...")
         pos = self.read_positions(ids)
-        missing = [m for m in ids if pos.get(m) is None]
+        missing = [m for m in ids if pos.get(m) is None or not math.isfinite(float(pos[m]))]
         if missing:
             raise ArmError(
-                "关节 {} 无响应，拒绝使能（避免部分关节出力造成失衡）".format(missing)
+                "[STARTUP_FEEDBACK] 关节 {} 无有效位置，拒绝使能".format(missing)
             )
 
         if verbose:
             print("[enable] 发送使能（kp={} kd={}）...".format(kp, kd))
-        for m in ids:
-            self.transport.send(CommType.ENABLE, m, payload_enable())
-            time.sleep(0.05)
-
-        # ---- 参考系对齐：报告值(0~2π) → 运控帧连续值 ----
-        base = {m: float(pos[m]) for m in ids}
-        probed, fallback, mismatch = [], [], {}
-        if ref_probe:
-            probed_map = self.probe_positions(ids, refs=pos, kd=max(float(kd), 0.5))
+        attempted = []
+        try:
             for m in ids:
-                if m in probed_map:
-                    diff = probed_map[m] - base[m]
-                    probed.append(m)
-                    if abs(diff) > 0.5:  # 差半圈以上 ⇒ 报告帧跨了 2π 边界
-                        mismatch[m] = diff
-                        base[m] = probed_map[m]  # 改用运控帧连续值
-                    # 一致（差异只在量化误差内）时保留报告值，行为与旧版完全一致
-                else:
-                    fallback.append(m)
+                if self._cancel_enable.is_set():
+                    raise ArmError("[ENABLE_CANCELLED] 使能期间收到停止请求")
+                attempted.append(m)  # An ambiguous send can still reach the drive.
+                self.transport.send(CommType.ENABLE, m, payload_enable())
+                time.sleep(0.05)
+            if self._cancel_enable.is_set():
+                raise ArmError("[ENABLE_CANCELLED] 使能期间收到停止请求")
+            measured = self.probe_positions(ids, refs=pos, kd=max(float(kd), 0.5)) if ref_probe else pos
+            missing = [m for m in ids if m not in measured or not math.isfinite(float(measured[m]))]
+            if missing:
+                raise ArmError(f"[STARTUP_FEEDBACK] ID{missing} 无健康连续位置反馈")
+            base = {m: float(measured[m]) for m in ids}
+            probed, fallback = (ids, []) if ref_probe else ([], ids)
+            mismatch = {m: base[m] - float(pos[m]) for m in ids if abs(base[m] - float(pos[m])) > 0.5}
+            for m in ids:
+                lim = self.limiter.limit_of(m)
+                if not lim.relative_window:
+                    continue
+                offset = mismatch.get(m, 0.0)
+                if not lim.pos_min + offset - .001 <= base[m] <= lim.pos_max + offset + .001:
+                    raise ArmError(f"[LIMIT_ALIGNMENT] ID{m} 脱离预设活动窗口；请重新读取起点")
+            moved_abs, failed_abs = self.limiter.rebase_absolute(base)
+            if failed_abs:
+                raise ArmError(f"[LIMIT_ALIGNMENT] ID{sorted(failed_abs)} 与绝对行程不符；保持原限位")
+        except (Exception, KeyboardInterrupt) as exc:
+            self._send_disable(attempted)
+            if isinstance(exc, (ArmError, KeyboardInterrupt)):
+                raise
+            raise ArmError(f"[ENABLE_FAILED] 使能未完成：{exc}") from exc
 
         # ---- 相对窗口随参考系平移 ----
         # 窗口是用 `MECH_POS`（0~2π 单圈报告）生成的，而 base 已改用连续位置；
@@ -451,34 +511,11 @@ class Arm:
         # 绝对窗口与实测起始位置对齐 —— **绝不让首帧目标被钳到窗口边界**。
         # 否则电机一使能就朝边界自动运动（真机实测：ID5 连续读数 −0.12，而限位表是
         # [5.1, 8.1]（同一物理行程的另一个圈数）→ 首帧被钳到 5.1，电机自转 5.2 rad）。
-        moved_abs, failed_abs = self.limiter.rebase_absolute(base)
         if verbose and moved_abs:
             for mid, (old, new) in sorted(moved_abs.items()):
                 print("        ↳ ID{} 绝对窗口按 2π 对齐到实测位置：[{:+.3f}, {:+.3f}] "
                       "→ [{:+.3f}, {:+.3f}]".format(
                           mid, old[0], old[1], new[0], new[1]))
-        if failed_abs:
-            # 两种失败要分开说，否则用户按错误的提示去查映射，方向全错：
-            #   * relative_window=True  → 已退化为「以实测为中心的相对窗口」（ID1~ID5）
-            #   * relative_window=False → 单圈行程关节（夹爪），窗口是物理极限，没动
-            deg = {m: v for m, v in failed_abs.items()
-                   if self.limiter.limit_of(m).relative_window}
-            one = {m: v for m, v in failed_abs.items() if m not in deg}
-            msg = "；".join(
-                "ID{} 实测 {:+.3f} 不在绝对行程 [{:+.3f}, {:+.3f}] 内".format(
-                    m, p, lo, hi)
-                for m, (p, lo, hi) in sorted(failed_abs.items()))
-            if verbose:
-                print("        ⚠ 绝对限位与实测位置不符：{}".format(msg))
-                if deg:
-                    print("          已退化为「以实测位置为中心的相对窗口」（首帧不会运动）；"
-                          "请核对 --mapping / 零位 / 限位表")
-                if one:
-                    print("          单圈行程关节（夹爪）保持绝对行程不动，只报警；"
-                          "请核对该关节的零位标定")
-            self._record_error(
-                "绝对限位与实测位置不符：{}".format(msg))
-
         self._ref_base = dict(base)
         self._ref_probed = {m: None for m in probed}
         self._ref_fallback = {m: None for m in fallback}
@@ -492,7 +529,7 @@ class Arm:
                               for m, d in sorted(mismatch.items()))))
                 print("          已改用连续值作为目标与增量基准（否则首帧会差一整圈）")
             if fallback:
-                print("        ⚠ {} 无探测反馈，沿用 MECH_POS 报告值；".format(
+                print("        ⚠ {} 按显式配置关闭探测，使用 MECH_POS；".format(
                     sorted(fallback)))
                 print("          若该关节读数贴近 0 或 2π，请改用相反方向点动")
 
@@ -501,25 +538,44 @@ class Arm:
             self._targets = {m: float(base[m]) for m in ids}
             self._gains = {m: (float(kp), float(kd)) for m in ids}
             self._feedback.clear()
+            self._feedback_time.clear()
             self._issues.clear()
             self._comm_fail = {m: 0 for m in ids}
         self.limiter.reset()
         for m in ids:
-            self.limiter.commit(m, base[m])
+            lim = self.limiter.limit_of(m)
+            self.limiter.commit(m, min(max(base[m], lim.pos_min), lim.pos_max))
 
         if verbose:
             for m in ids:
                 print("        ID{} 起始 {:+8.4f} rad".format(m, base[m]))
 
-        self._enabled = True
-        self.start_loop()
+        with self._lifecycle_lock:
+            aborted = self._cancel_enable.is_set()
+            if not aborted:
+                self._enabled = True
+                self.start_loop()
+        if aborted:
+            self._send_disable(attempted)
+            raise ArmError("[ENABLE_CANCELLED] 使能期间收到停止请求")
         if settle > 0:
             time.sleep(settle)
+        if not self._enabled or not self._running:
+            raise ArmError("[ENABLE_CANCELLED] 使能收尾时控制已停止，请查看关节反馈和日志")
         if verbose:
             print("[enable] 控制循环已启动 @ {} Hz".format(self.loop_hz))
         return base
 
-    def disable(self, ids=None, clear_fault: bool = True, verbose: bool = False):
+    def _send_disable(self, ids, clear_fault=False):
+        self._stop_requested = True
+        for mid in ids:
+            try:
+                self.transport.send(CommType.DISABLE, mid, payload_disable(clear_fault))
+            except Exception as exc:  # noqa: BLE001
+                self._stop_unconfirmed = True
+                self._record_error(f"[STOP_UNCONFIRMED] ID{mid} 失能指令发送失败：{exc}")
+
+    def disable(self, ids=None, clear_fault: bool = False, verbose: bool = False):
         """
         停止控制循环并失能关节。
 
@@ -527,18 +583,14 @@ class Arm:
         """
         self.stop_loop()
         ids = list(ids) if ids else list(self.ids)
-        for mid in ids:
-            try:
-                self.transport.send(CommType.DISABLE, mid, payload_disable(clear_fault))
-            except Exception as exc:  # noqa: BLE001
-                self._record_error("ID{} 失能指令发送失败：{}".format(mid, exc))
+        self._send_disable(ids, clear_fault)
         with self._lock:
             self._targets.clear()
             self._gains.clear()
         self.limiter.reset()
         self._enabled = False
         if verbose:
-            print("[disable] 已失能 {}，注意机械臂会因重力下坠".format(ids))
+            print(f"[disable] ID{ids} 停止状态：{self.stop_state}；请核对硬件状态")
 
     def emergency_stop(self, verbose: bool = True):
         """
@@ -558,16 +610,12 @@ class Arm:
                     CommType.MOTION_CONTROL, mid, payload,
                     data_area2=encode_torque(0.0, params),
                 )
-            except Exception:  # noqa: BLE001
-                pass
-        for mid in self.ids:
-            try:
-                self.transport.send(CommType.DISABLE, mid, payload_disable(True))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                self._record_error(f"[STOP_UNCONFIRMED] ID{mid} 零力矩指令发送失败：{exc}")
+        self._send_disable(self.ids)
         self._enabled = False
         if verbose:
-            print("[急停] 已停止控制循环、发送零力矩并失能所有关节")
+            print("[急停] 已请求停止控制并发送零力矩/失能指令；请核对硬件状态")
 
     # ------------------------------------------------------------------
     # 控制循环
@@ -581,13 +629,18 @@ class Arm:
         self._thread.start()
 
     def stop_loop(self, timeout: float = 2.0):
-        if not self._running:
-            return
-        self._running = False
+        with self._lifecycle_lock:
+            self._cancel_enable.set()
+            self._running = False
         thread = self._thread
-        self._thread = None
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=timeout)
+        if thread is not None and not thread.is_alive() and self._thread is thread:
+            self._thread = None
+
+    def _halt_on_fault(self, message):
+        self._record_error(message)
+        self.emergency_stop(verbose=False)
 
     def _loop(self):
         period = 1.0 / self.loop_hz
@@ -600,7 +653,9 @@ class Arm:
             try:
                 self._step(dt)
             except Exception as exc:  # noqa: BLE001
-                self._record_error("控制循环异常：{}: {}".format(type(exc).__name__, exc))
+                self._halt_on_fault(f"[CONTROL_FAULT] {type(exc).__name__}: {exc}")
+            if not self._running:
+                break
             # 时序统计（H3）：环周期 dt 与单周期实际耗时（含 5 关节串行往返）
             self._stat_dt.append(dt)
             self._stat_busy.append(time.perf_counter() - now)
@@ -631,14 +686,25 @@ class Arm:
             if batch is not None:
                 pos = {m: f.get("position_rad") for m, f in feedback.items()
                        if f.get("position_rad") is not None}
+                passive = {mid for mid in targets if gains.get(mid, (0., 0.))[0] <= 0 and mid <= 5}
+                if passive and len(self.fresh_positions(passive)) != len(passive):
+                    self._halt_on_fault("[GRAVITY_FEEDBACK] 柔顺关节缺少健康位置，停止控制")
+                    return
                 try:
                     ff_all = batch(pos) or {}
+                    if any(mid not in ff_all or not math.isfinite(float(ff_all[mid])) for mid in passive):
+                        raise ValueError("缺少柔顺关节的有限补偿力矩")
                 except Exception as exc:  # noqa: BLE001
+                    if passive:
+                        self._halt_on_fault(f"[GRAVITY_PROVIDER] 柔顺补偿失效：{exc}")
+                        return
                     self._record_error(
                         "前馈力矩计算失败（整臂）：{}: {}".format(type(exc).__name__, exc))
                     ff_all = {}
 
         for mid in self.ids:
+            if not self._running:
+                return
             target = targets.get(mid)
             if target is None:
                 continue
@@ -653,6 +719,9 @@ class Arm:
                     try:
                         tq_ff = float(self._torque_provider(mid, feedback.get(mid)) or 0.0)
                     except Exception as exc:  # noqa: BLE001
+                        if kp <= 0 and mid <= 5:
+                            self._halt_on_fault(f"[GRAVITY_PROVIDER] ID{mid} 柔顺补偿失效：{exc}")
+                            return
                         self._record_error(
                             "前馈力矩计算失败 ID{}：{}: {}".format(mid, type(exc).__name__, exc)
                         )
@@ -681,28 +750,29 @@ class Arm:
             try:
                 cmd = self.limiter.clamp_command(mid, cmd_pos, cmd_vel, tq_ff, kp, kd, dt=dt)
             except SafetyViolation as exc:
-                self._record_error(str(exc))
-                continue
+                self._halt_on_fault(f"[INVALID_COMMAND] {exc}")
+                return
 
             resp = self._send_mit(mid, cmd)
-            if resp is None:
+            fb = self._parse_feedback(resp, mid) if resp is not None else None
+            if not fb or fb.get("position_rad") is None or not math.isfinite(float(fb["position_rad"])):
                 fails = self._comm_fail.get(mid, 0) + 1
                 self._comm_fail[mid] = fails
                 if fails >= self.max_consecutive_errors:
-                    self._record_error(
-                        "ID{} 连续 {} 帧无响应，判定链路异常".format(mid, fails)
-                    )
+                    self._halt_on_fault(f"[FEEDBACK_LOST] ID{mid} 连续 {fails} 帧无有效反馈")
+                    return
                 continue
 
             self._comm_fail[mid] = 0
             self.limiter.commit(mid, cmd["pos"])
-            fb = self._parse_feedback(resp, mid)
-            if fb is not None:
-                with self._lock:
-                    self._feedback[mid] = fb
-                    self._issues[mid] = self.limiter.check_feedback(
-                        mid, fb, expect_enabled=True
-                    )
+            issues = self.limiter.check_feedback(mid, fb, expect_enabled=True)
+            with self._lock:
+                self._feedback[mid] = fb
+                self._feedback_time[mid] = time.monotonic()
+                self._issues[mid] = issues
+            if issues:
+                self._halt_on_fault(f"[DRIVE_UNHEALTHY] ID{mid} {'；'.join(issues)}")
+                return
 
     def _send_mit(self, mid, cmd):
         """发送一帧 MIT 运控并等待该关节的 Type 2 反馈；超时返回 None"""
@@ -721,13 +791,15 @@ class Arm:
         )
 
     def _parse_feedback(self, resp, mid):
-        raw = resp.get("raw") or b""
-        if len(raw) < 6:
-            return None
-        raw_can_id = int.from_bytes(raw[2:6], "big")
-        if self.transport.use_uart2can:
-            raw_can_id = raw_can_id >> 3
-        return parse_feedback(raw_can_id, resp["payload"], self.params.get(mid))
+        can_id = resp.get("can_id")
+        if can_id is None:
+            raw = resp.get("raw") or b""
+            if len(raw) < 6:
+                return None
+            can_id = int.from_bytes(raw[2:6], "big")
+            if self.transport.use_uart2can:
+                can_id = can_id >> 3
+        return parse_feedback(can_id, resp["payload"], self.params.get(mid))
 
     # ------------------------------------------------------------------
     # 监控

@@ -47,10 +47,8 @@ import time
 if __package__ in (None, ""):  # 支持直接 python stage0_detect.py 运行
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from arm_control.protocol import (
-        CommType,
         ParamIndex,
         PARAM_NAMES,
-        MOTOR_TYPE_NAMES,
         RunMode,
     )
     from arm_control.transport import (
@@ -61,10 +59,8 @@ if __package__ in (None, ""):  # 支持直接 python stage0_detect.py 运行
     )
 else:
     from .protocol import (
-        CommType,
         ParamIndex,
         PARAM_NAMES,
-        MOTOR_TYPE_NAMES,
         RunMode,
     )
     from .transport import (

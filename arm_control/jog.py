@@ -71,7 +71,6 @@ if __package__ in (None, ""):  # 支持直接 python jog.py 运行
         ARM_MOTOR_TYPES,
         MOTOR_TYPE_NAMES,
         MOTOR_PARAMS,
-        ParamIndex,
         arm_params_map,
     )
     from arm_control.safety import JointLimit
@@ -83,7 +82,6 @@ else:
         ARM_MOTOR_TYPES,
         MOTOR_TYPE_NAMES,
         MOTOR_PARAMS,
-        ParamIndex,
         arm_params_map,
     )
     from .safety import JointLimit

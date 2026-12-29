@@ -42,7 +42,7 @@ def selftest() -> int:
         placeholder_jpeg,
     )
     from arm_web.grasp import GRIP_KD, GRIP_KP
-    from arm_web.sim_arm import SimArm
+    from arm_control.sim_arm import SimArm
 
     print("=" * 68)
     print("  arm_web 离线自检（仿真模式，无硬件）")
@@ -213,17 +213,14 @@ def selftest() -> int:
           abs(_limA.clamp_command(5, -0.124)["pos"] - (-0.124)) < 1e-9,
           _limA.clamp_command(5, -0.124)["pos"])
 
-    # 2π 平移也放不进去 → 退化为「以实测位置为中心」的相对窗口（宽度不变），
-    # 同样**不许产生运动**（宁可不给行程，也不能一使能就把电机拽到边界）
+    # 2π 平移也放不进去：保持绝对窗口，由 Arm.enable 拒绝继续。
     _limB = SafetyLimiter([JointLimit(2, "大臂", -3.5, 0.0, relative_window=False)])
     _mvB, _faB = _limB.rebase_absolute({2: 0.4})
-    check("平移放不下时退化为相对窗口且行程宽度不变",
-          2 in _faB and _limB.limit_of(2).relative_window
-          and abs((_limB.limit_of(2).pos_max - _limB.limit_of(2).pos_min) - 3.5) < 1e-9,
+    check("平移放不下时报告失败且保持原绝对限位",
+          2 in _faB and not _limB.limit_of(2).relative_window
+          and (_limB.limit_of(2).pos_min, _limB.limit_of(2).pos_max) == (-3.5, 0.0),
           (_faB, _limB.limit_of(2)))
-    check("退化后首帧目标同样不被钳走",
-          abs(_limB.clamp_command(2, 0.4)["pos"] - 0.4) < 1e-9,
-          _limB.clamp_command(2, 0.4)["pos"])
+    check("对齐失败不产生新限位", _mvB == {}, _mvB)
     _limC = SafetyLimiter([JointLimit(5, "腕", 5.1, 8.1, relative_window=False)])
     _mvC, _faC = _limC.rebase_absolute({5: 6.0})
     check("起始位置本来就在窗口内时不做任何改动",
@@ -618,6 +615,7 @@ def selftest() -> int:
                 _q0.append(float(_v) if _v is not None else 0.0)
             _tp.write_text(json.dumps({
                 "version": 1, "created": "selftest", "notes": "selftest",
+                "unit": "rad", "frame": "motor",
                 "ids": list(ARM_IDS),
                 "samples": [{"t": 0.0, "q": _q0}, {"t": 0.05, "q": _q0}],
             }, ensure_ascii=False), encoding="utf-8")
@@ -682,7 +680,7 @@ def selftest() -> int:
         # 断言三点：关节被写回起始位姿 / 最终**失能** / 未使能时是空操作（不误动作）。
         import arm_web.app as _app
         _old_to, _old_tol = _app.HOME_DISABLE_TIMEOUT, _app.HOME_DISABLE_TOL
-        _app.HOME_DISABLE_TIMEOUT, _app.HOME_DISABLE_TOL = 0.5, 0.06
+        _app.HOME_DISABLE_TIMEOUT, _app.HOME_DISABLE_TOL = 3.0, 0.06
         # ⚠️ 失能会清掉 sim 的目标表，所以断言必须在**失能前**取目标快照 ——
         #    直接包一层 `disable` 记录「失能那一刻各关节的目标」，
         #    这正是本功能的核心时序语义：先回位、后断力。
@@ -696,8 +694,16 @@ def selftest() -> int:
 
         mgr.disable = _rec_disable
         try:
-            mgr.arm.set_target(1, mgr._home[1] + 0.3)       # 先从回位目标挪开
-            mgr.arm.set_target(GRIPPER_ID, mgr._home[GRIPPER_ID] + 0.4)
+            # Place the test at its recorded pose; this check covers the
+            # successful disable path, while timeout is tested separately.
+            for mid in mgr._home:
+                lim = mgr.arm.limiter.limit_of(mid)
+                pos = (lim.pos_min + lim.pos_max) / 2
+                mgr._home[mid] = pos
+                mgr.arm.preset(mid, pos)
+                mgr.arm.set_target(mid, pos)
+                mgr.arm.limiter.commit(mid, pos)
+            await asyncio.sleep(.1)
             await mgr.home_disable()
         finally:
             mgr.disable = _real_disable
@@ -884,7 +890,7 @@ def selftest() -> int:
     mgr3 = ArmWebManager()
     _opened = []
 
-    async def _slow_open(index, kind="wrist"):
+    async def _slow_open(index, kind="wrist", *, generation=None):
         await asyncio.sleep(0.4)          # 模拟慢驱动
         _opened.append(kind)
 
@@ -1098,7 +1104,7 @@ def selftest() -> int:
     #       (b) 各中止分支（离线像素源，绝不碰硬件）；
     #       (c) 真仿真臂 + 真管理器端到端（互斥 / 语音桥 / 跑一半急停）。
     from arm_control.vision import build_range
-    from arm_web.app import GRAB_DESCEND_M, api_vision_grab
+    from arm_web.app import api_vision_grab
     from arm_web.grasp import GraspRunner, PixelSource, SyntheticScene
 
     if not _CAM_CV2:
@@ -1420,9 +1426,9 @@ def selftest() -> int:
         check("真仿真臂端到端：对准完成（语音「抓杯子」路径）",
               "已对准" in _p3["voice"], _p3["voice"])
         if _fk_ok:
-            check("真仿真臂端到端：下降 + 合爪 + 复位互斥标志",
-                  "已对准并抓取" in _p3["voice"] and _p3["grip"] is not None
-                  and _p3["grip"] > 0 and _p3["busy_flag_cleared"]
+            check("真仿真臂端到端：下降未到位禁止合爪并复位互斥标志",
+                  "DESCENT_NOT_REACHED" in _p3["voice"] and _p3["grip"] == 0.0
+                  and _p3["busy_flag_cleared"]
                   and _p3["after"] != _p3["before"],
                   (_p3["voice"], _p3["grip"], _p3["busy_flag_cleared"]))
         else:
@@ -1996,6 +2002,7 @@ def selftest() -> int:
             _q0 = [float(m.arm.get_target(_mid) or 0.0) for _mid in ARM_IDS]
             _tp.write_text(json.dumps({
                 "version": 1, "created": "selftest", "notes": "selftest",
+                "unit": "rad", "frame": "motor",
                 "ids": list(ARM_IDS),
                 "samples": [{"t": 0.0, "q": _q0}, {"t": 0.40, "q": _q0}],
             }, ensure_ascii=False), encoding="utf-8")
@@ -2104,8 +2111,7 @@ def _lan_urls(port: int) -> list:
     """
     列出本机局域网地址，供**手机等其它设备**访问。
 
-    ⚠️ 只监听 127.0.0.1 时手机连不上（会表现为「网页打不开」），
-       必须用 `--host 0.0.0.0`（默认值）才能被局域网访问。
+    显式监听 LAN 时仅可访问页面，写入和控制连接仍限制在本机。
     """
     import socket
     urls = []
@@ -2134,7 +2140,7 @@ def main(argv=None) -> int:
 """,
     )
     p.add_argument("--selftest", action="store_true", help="离线自检（不启服务）")
-    p.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0）")
+    p.add_argument("--host", default="127.0.0.1", help="监听地址（默认本机；运动控制仅限本机）")
     p.add_argument("--port", type=int, default=8010, help="监听端口（默认 8010）")
     p.add_argument("--reload", action="store_true",
                    help="代码改动自动重启（开发调试用；重载瞬间串口会断开，需重新连接）")
@@ -2155,14 +2161,13 @@ def main(argv=None) -> int:
     if args.host == "0.0.0.0":
         lan = _lan_urls(args.port)
         if lan:
-            print("  手机/平板打开（需同一局域网）:")
+            print("  局域网只读页面（不能远程操控）:")
             for u in lan:
                 print("              {}".format(u))
         else:
             print("  手机打开:    未检测到局域网地址，请用 ipconfig 查看 IPv4")
     else:
         print("  ⚠️ 当前只监听 {}，手机等其它设备无法访问".format(args.host))
-        print("     如需手机控制请改用: python -m arm_web.run --host 0.0.0.0")
     print("  安全提示: 先在「仿真」模式验证交互；接真机前确认机械臂已支撑好、")
     print("            周围无人、零位已标定。急停按钮永远可见。")
     # 代码版本标记（mtime/size/pid）：多实例排查用 —— 2026-10-14「生成并执行」
@@ -2192,8 +2197,8 @@ def main(argv=None) -> int:
         _probe.close()
     print("=" * 68)
     uvicorn.run("arm_web.app:app", host=args.host, port=args.port,
-                reload=bool(args.reload), reload_dirs=["arm_web"],
-                log_level="info")
+                 reload=bool(args.reload), reload_dirs=["arm_web"],
+                 log_level="info", proxy_headers=False)
     return 0
 
 

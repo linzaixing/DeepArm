@@ -25,6 +25,8 @@ import struct
 import threading
 import time
 
+from robstride_dynamics.motor_link import SerialATLink, encode_at_frame
+
 try:
     import serial
     from serial.tools import list_ports
@@ -36,11 +38,9 @@ from .protocol import (
     CommType,
     READ_ONLY_COMM_TYPES,
     build_can_id,
-    parse_at_frame,
+    parse_can_id,
 )
 
-AT_HEADER = b"AT"
-AT_END = b"\r\n"
 HANDSHAKE_FRAME = b"AT+AT\r\n"
 
 
@@ -122,51 +122,32 @@ class ATTransport:
         self.host_can_id = host_can_id
         self.read_only = read_only
 
-        self._ser = None
         self._lock = threading.Lock()
-        self._rx_buf = bytearray()
-        #: 收到的原始字节累计数。`_rx_buf` 会按 `\r\n` 被消费掉，所以判断
-        #: 「这轮到底有没有回话」只能靠这个计数（见 `handshake`）。
-        self._rx_total = 0
+        self._link = SerialATLink(port, baudrate, timeout, shifted=use_uart2can)
 
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
     @property
     def is_open(self) -> bool:
-        return self._ser is not None and self._ser.is_open
+        return self._link.is_open
 
     def open(self):
         if serial is None:
             raise ATTransportError(
                 "未安装 pyserial，请先执行: pip install pyserial"
             )
-        if self.is_open:
-            return
-        try:
-            self._ser = serial.Serial(
-                port=self.port,
-                baudrate=self.baudrate,
-                bytesize=serial.EIGHTBITS,
-                parity=serial.PARITY_NONE,
-                stopbits=serial.STOPBITS_ONE,
-                timeout=self.timeout,
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise ATTransportError(
-                "打开串口 {} 失败: {}（检查端口是否被占用）".format(self.port, exc)
-            )
-        self._ser.reset_input_buffer()
-        self._ser.reset_output_buffer()
-        self._rx_buf = bytearray()
+        with self._lock:
+            try:
+                self._link.open()
+            except Exception as exc:
+                raise ATTransportError(
+                    "打开串口 {} 失败: {}（检查端口是否被占用）".format(self.port, exc)
+                ) from exc
 
     def close(self):
         with self._lock:
-            if self._ser is not None:
-                try:
-                    self._ser.close()
-                finally:
-                    self._ser = None
+            self._link.close()
 
     def __enter__(self):
         self.open()
@@ -178,33 +159,12 @@ class ATTransport:
     # ------------------------------------------------------------------
     # CAN ID <-> 模块格式转换
     # ------------------------------------------------------------------
-    def _encode_can_id(self, can_id: int) -> int:
-        if self.use_uart2can:
-            can_id = (can_id << 3) + 0x04
-        return can_id & 0xFFFFFFFF
-
-    def _decode_can_id(self, can_id: int) -> int:
-        if self.use_uart2can:
-            can_id = can_id >> 3
-        return can_id
-
-    # ------------------------------------------------------------------
-    # 帧构造
-    # ------------------------------------------------------------------
     def build_frame(self, comm_type: int, target_id: int, payload: bytes = b"",
                     data_area2: int = None) -> bytes:
         if data_area2 is None:
             data_area2 = self.host_can_id
         can_id = build_can_id(comm_type, data_area2, target_id)
-        can_id = self._encode_can_id(can_id)
-
-        frame = bytearray()
-        frame += AT_HEADER
-        frame += struct.pack(">I", can_id)
-        frame.append(len(payload))
-        frame += payload
-        frame += AT_END
-        return bytes(frame)
+        return encode_at_frame(can_id, payload, shifted=self.use_uart2can)
 
     # ------------------------------------------------------------------
     # 发送 / 接收
@@ -228,31 +188,16 @@ class ATTransport:
     def _write_locked(self, frame: bytes):
         if not self.is_open:
             raise ATTransportError("串口未打开")
-        self._ser.reset_input_buffer()
-        self._ser.write(frame)
-        self._ser.flush()
+        self._link.flush_input()
+        self._link.write(frame)
 
     def _read_frame_locked(self, deadline: float):
         """从串口读出一个完整的 AT 帧（不含帧尾），超时返回 None"""
-        while time.time() < deadline:
-            waiting = self._ser.in_waiting
-            chunk = self._ser.read(waiting if waiting > 0 else 1)
-            if not chunk:
-                continue
-            self._rx_buf += chunk
-            self._rx_total += len(chunk)
-
-            while True:
-                idx = self._rx_buf.find(AT_END)
-                if idx < 0:
-                    break
-                raw = bytes(self._rx_buf[:idx])
-                del self._rx_buf[:idx + len(AT_END)]
-                parsed = parse_at_frame(raw, use_uart2can=self.use_uart2can)
-                if parsed is not None:
-                    parsed["raw"] = raw
-                    return parsed
-        return None
+        frame = self._link.receive(deadline)
+        if frame is None:
+            return None
+        can_id, payload, raw = frame
+        return {**parse_can_id(can_id), "payload": payload, "raw": raw}
 
     def request(self, comm_type: int, target_id: int, payload: bytes = b"",
                 timeout: float = 0.3, match=None, data_area2: int = None):
@@ -275,8 +220,8 @@ class ATTransport:
 
         with self._lock:
             self._write_locked(frame)
-            deadline = time.time() + timeout
-            while time.time() < deadline:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
                 parsed = self._read_frame_locked(deadline)
                 if parsed is None:
                     return None
@@ -289,7 +234,7 @@ class ATTransport:
         from .protocol import payload_read_param, parse_param_read_response
 
         def _match(p):
-            if p["comm_type"] != CommType.READ_PARAM:
+            if p["comm_type"] != CommType.READ_PARAM or p["responder_id"] != target_id:
                 return False
             if len(p["payload"]) < 2:
                 return False
@@ -357,11 +302,7 @@ class ATTransport:
         )
         if resp is None:
             return None
-        # 反馈帧的 CAN ID 需用原始（未移位）值解析故障位/模式状态
-        raw_can_id = int.from_bytes(resp["raw"][2:6], "big")
-        if self.use_uart2can:
-            raw_can_id = raw_can_id >> 3
-        return parse_feedback(raw_can_id, resp["payload"], params)
+        return parse_feedback(resp["can_id"], resp["payload"], params)
 
     # ------------------------------------------------------------------
     # 握手
@@ -369,23 +310,14 @@ class ATTransport:
     def handshake(self, retries: int = 5, timeout: float = 0.3) -> bool:
         """发送 AT+AT 握手帧，收到**任意应答**即认为成功。
 
-        ⚠️ 2026-09-29 实测修正：灵足适配器对 `AT+AT` 回的是 `OK\\r\\n`，
-        它**不是**合法 AT 帧（没有 `AT` 头），`parse_at_frame` 必然返回 None。
-        旧实现回退判断看的是 `self._rx_buf.startswith(AT_HEADER)`，但
-        `_read_frame_locked` 已经把这 4 个字节按 `\\r\\n` 整段消费掉了 ——
-        `_rx_buf` 此时一定是空的，**这个分支永远不可能命中**，于是适配器明明
-        正常应答、`handshake()` 却恒返回 False（`stage0_detect` 因此会误判）。
-        改为用 `_rx_total` 计数判断「这一轮到底有没有收到字节」。
+        适配器可能回复文本 `OK` 而非二进制帧，因此同时检查收到的原始字节数。
         """
         with self._lock:
             for _ in range(retries):
-                self._rx_total = 0
+                before = self._link.rx_total
                 self._write_locked(HANDSHAKE_FRAME)
-                deadline = time.time() + timeout
-                while time.time() < deadline:
-                    if self._read_frame_locked(deadline) is not None:
-                        return True
-                if self._rx_total > 0:
+                if (self._read_frame_locked(time.monotonic() + timeout) is not None
+                        or self._link.rx_total > before):
                     return True
             return False
 

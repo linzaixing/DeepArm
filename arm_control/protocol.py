@@ -29,6 +29,8 @@ from __future__ import annotations
 import struct
 from enum import IntEnum
 
+from robstride_dynamics import motor_link
+
 
 # --------------------------------------------------------------------------
 # 通信类型
@@ -409,23 +411,20 @@ TARGET_MASK = 0xFF
 
 def build_can_id(comm_type: int, data_area2: int, target_id: int) -> int:
     """构造 29 位扩展 CAN ID（不含 CAN_EFF_FLAG）"""
-    return (
-        ((int(comm_type) & COMM_TYPE_MASK) << 24)
-        | ((int(data_area2) & DATA_AREA2_MASK) << 8)
-        | (int(target_id) & TARGET_MASK)
-    )
+    return motor_link.build_can_id(comm_type, data_area2, target_id)
 
 
 def parse_can_id(can_id: int) -> dict:
     """解析 29 位扩展 CAN ID（自动屏蔽 CAN_EFF_FLAG）"""
     can_id &= CAN_EFF_MASK
+    kind, extra, target = motor_link.split_can_id(can_id)
     return {
         "can_id": can_id,
-        "comm_type": (can_id >> 24) & COMM_TYPE_MASK,
-        "data_area2": (can_id >> 8) & DATA_AREA2_MASK,
+        "comm_type": kind,
+        "data_area2": extra,
         # 应答帧：Bit15~8 为应答电机 ID
         "responder_id": (can_id >> 8) & 0xFF,
-        "target_id": can_id & TARGET_MASK,
+        "target_id": target,
         # 反馈帧专用
         "fault_code": (can_id >> 16) & 0x3F,
         "mode_state": (can_id >> 22) & 0x03,
@@ -458,8 +457,7 @@ def payload_motion_control(pos: float, vel: float, kp: float, kd: float,
     ⚠️ 目标前馈力矩**不在载荷里**，而是编码进 CAN ID 的「数据区2」，
        见 `encode_torque()` 与 `build_can_id(CommType.MOTION_CONTROL, tq_uint, motor_id)`。
     """
-    return struct.pack(
-        ">HHHH",
+    return motor_link.motion_payload(
         float_to_uint(pos, params.p_min, params.p_max),
         float_to_uint(vel, params.v_min, params.v_max),
         float_to_uint(kp, 0.0, params.kp_max),
@@ -549,19 +547,19 @@ def parse_feedback(can_id: int, payload: bytes, params: MotorParams = None) -> d
 
     params 为 None 时只返回 raw 值；给出量程时同时返回换算后的物理量。
     """
-    if len(payload) < 8:
+    decoded = motor_link.decode_feedback(can_id, payload)
+    if decoded is None:
         return None
-    pos_raw, vel_raw, tq_raw, temp_raw = struct.unpack(">HHHH", payload[0:8])
-    info = parse_can_id(can_id)
+    motor_id, mode_state, fault_code, pos_raw, vel_raw, tq_raw, temperature = decoded
     fb = {
-        "motor_id": info["responder_id"],
+        "motor_id": motor_id,
         "pos_raw": pos_raw,
         "vel_raw": vel_raw,
         "torque_raw": tq_raw,
-        "temperature_c": temp_raw / 10.0,
-        "mode_state": info["mode_state"],
-        "fault_code": info["fault_code"],
-        "faults": decode_fault_bits(info["fault_code"]),
+        "temperature_c": temperature,
+        "mode_state": mode_state,
+        "fault_code": fault_code,
+        "faults": decode_fault_bits(fault_code),
     }
     if params is not None:
         fb["position_rad"] = uint_to_float(pos_raw, params.p_min, params.p_max)
@@ -580,13 +578,10 @@ def parse_at_frame(frame: bytes, use_uart2can: bool = True):
 
     返回 dict 或 None。
     """
-    if len(frame) < 7 or not frame.startswith(b"AT"):
+    decoded = motor_link.decode_at_frame(frame, shifted=use_uart2can)
+    if decoded is None:
         return None
-    can_id = struct.unpack(">I", frame[2:6])[0]
-    if use_uart2can:
-        can_id = can_id >> 3
-    payload_len = frame[6]
-    payload = frame[7:7 + payload_len] if payload_len > 0 else b""
+    can_id, payload = decoded
     info = parse_can_id(can_id)
     info["payload"] = payload
     return info

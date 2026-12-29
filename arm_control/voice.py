@@ -310,10 +310,11 @@ class VoiceController:
 class ArmVoiceController(VoiceController):
     """把意图接到 `Arm`（jog）与 `homing.home_to`（home）"""
 
-    def __init__(self, arm, joint_signs=None, home_speed=0.15):
+    def __init__(self, arm, joint_signs=None, home_speed=0.15, home_m0=None):
         self.arm = arm
         self.signs = dict(joint_signs or DEFAULT_JOINT_SIGNS)
         self.home_speed = float(home_speed)
+        self._home_m0 = home_m0
 
     def home(self):
         try:
@@ -322,7 +323,7 @@ class ArmVoiceController(VoiceController):
             from arm_control.homing import home_to, motor_targets
         if not self.arm.is_enabled:
             return "机械臂未使能，无法回零"
-        targets = motor_targets({m: 0.0 for m in self.signs})
+        targets = motor_targets({m: 0.0 for m in self.signs}, joint_signs=self.signs, m0=self._home_m0)
         res = home_to(self.arm, targets, speed=self.home_speed, verbose=False)
         return "回零完成" if res["ok"] else "回零失败：{}".format(res["reason"])
 
@@ -428,6 +429,11 @@ def handle_text(text, client, controller, verbose=False):
     if not ok:
         return {"action": "reject", "reason": reason}, "已拒绝：{}".format(reason)
 
+    return execute_intent(intent, controller)
+
+
+def execute_intent(intent, controller):
+    """Dispatch a validated intent without consulting a model again."""
     if intent["action"] == "reject":
         return intent, "已拒绝：{}".format(intent.get("reason", ""))
 
@@ -699,12 +705,13 @@ def selftest():
     arm = Arm(mock, default_limits(ids=[1, 2, 3, 4, 5]), params_map,
               loop_hz=200.0, cmd_timeout=0.05)
     arm.enable(kp=60.0, kd=2.0, settle=0.2, verbose=False)
-    avc = ArmVoiceController(arm)
+    avc = ArmVoiceController(arm, home_m0=dict.fromkeys(range(1, 6), 0.0))
+    initial_target = arm.get_target(2)
     reply = avc.jog(2, 0.1)
     check("ArmVoiceController.jog 目标前移",
-          abs(arm.get_target(2) - 0.1) < 1e-9, reply)
+          abs(arm.get_target(2) - initial_target - 0.1) < 1e-9, reply)
     avc.jog(2, -0.05)
-    check("连续点动按增量叠加", abs(arm.get_target(2) - 0.05) < 1e-9)
+    check("连续点动按增量叠加", abs(arm.get_target(2) - initial_target - 0.05) < 1e-9)
     avc.jog(2, 5.0)          # 目标值本身不被篡改；钳制发生在指令层
     time.sleep(0.3)          # 等增量斜坡推进，实测位置必须被绝对软限位挡住
     check("点动实测位置被绝对软限位钳住（≤0.70）",

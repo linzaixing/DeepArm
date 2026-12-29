@@ -565,10 +565,13 @@ class GraspRunner:
         if time.perf_counter() - t0 > float(timeout):
             return 0.0, "下降前已超过总超时"
 
+        fresh = getattr(self.arm, "fresh_positions", None)
         fb = self.arm.get_feedback() or {}
+        measured = (fresh(self.ids) if fresh else
+                    {m: (fb.get(m) or {}).get("position_rad") for m in self.ids})
         q = {}
         for mid in self.ids:
-            m = (fb.get(mid) or {}).get("position_rad")
+            m = measured.get(mid)
             if m is None:
                 return 0.0, "ID{} 无反馈，无法下降".format(mid)
             q[mid] = self.sign[mid] * (float(m) - self.m0[mid])
@@ -586,6 +589,11 @@ class GraspRunner:
               for mid, d in dq.items() if abs(float(d)) > 1e-9}
         if not dm or max(abs(v) for v in dm.values()) < 1e-6:
             return 0.0, "解出的下降增量≈0（可能已被软限位钳制），已中止"
+        try:
+            estimated, _ = solver.fk({m: q[m] + dq.get(m, 0.0) for m in q})
+            checked_descent(p0, estimated, step_m)
+        except (ValueError, RuntimeError) as exc:
+            return 0.0, str(exc)
         for mid, d in sorted(dm.items()):
             if travel.get(mid, 0.0) + abs(d) > MAX_TRAVEL:
                 return 0.0, "ID{} 累计行程将超过 {:.2f} rad，已中止".format(
@@ -603,11 +611,16 @@ class GraspRunner:
             await self.set_joint(mid, cur + d)
             travel[mid] = travel.get(mid, 0.0) + abs(d)
         await asyncio.sleep(max(self.settle, 0.4))
+        why = self._stop_reason()
+        if why:
+            return 0.0, why
 
         fb2 = self.arm.get_feedback() or {}
+        measured = (fresh(self.ids) if fresh else
+                    {m: (fb2.get(m) or {}).get("position_rad") for m in self.ids})
         q2 = {}
         for mid in self.ids:
-            m = (fb2.get(mid) or {}).get("position_rad")
+            m = measured.get(mid)
             if m is None:
                 return 0.0, "下降后 ID{} 无反馈".format(mid)
             q2[mid] = self.sign[mid] * (float(m) - self.m0[mid])
@@ -615,12 +628,10 @@ class GraspRunner:
             p1, _ = solver.fk(q2)
         except Exception as exc:  # noqa: BLE001
             return 0.0, "下降后 FK 复测失败：{}".format(exc)
-        dz = float(p1[2]) - float(p0[2])
-        if dz > -1e-4:
-            return 0.0, "下降方向异常：FK 复测 dz={:+.4f} m（末端没往下走）".format(dz)
-        if abs(dz) < 0.2 * float(step_m):
-            return 0.0, "下降位移过小：dz={:+.4f} m（可能已被限位钳制）".format(dz)
-        return -dz, ""
+        try:
+            return checked_descent(p0, p1, step_m), ""
+        except ValueError as exc:
+            return 0.0, str(exc)
 
     # ------------------------------------------------------------ 主流程
     async def run(self, hsv_range, min_area=DEFAULT_MIN_AREA,
@@ -836,6 +847,20 @@ class GraspRunner:
 
         return self._result(ok=True, reason="完成", descended_m=round(descended, 4),
                             closed=closed, ms=_ms(), **base)
+
+
+def checked_descent(before, after, requested):
+    """Refuse closure if measured contact height or lateral alignment is unknown."""
+    delta = np.asarray(after, dtype=float) - np.asarray(before, dtype=float)
+    if delta.shape != (3,) or not np.all(np.isfinite(delta)) or not math.isfinite(requested) or requested <= 0:
+        raise ValueError("[DESCENT_NOT_REACHED] 无有效下降测量")
+    distance = -float(delta[2])
+    dz_tolerance = max(.0007, .10 * requested)
+    if distance <= 0 or abs(distance - requested) > dz_tolerance:
+        raise ValueError(f"[DESCENT_NOT_REACHED] 实测下降 {distance:.4f} m，目标 {requested:.4f} m；禁止合爪")
+    if np.linalg.norm(delta[:2]) > max(.001, .10 * requested):
+        raise ValueError("[DESCENT_LATERAL] 实测横向偏移超差；禁止合爪")
+    return distance
 
 
 __all__ = ["CameraPixelSource", "GraspRunner", "PixelSource", "SyntheticScene"]

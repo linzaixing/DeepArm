@@ -42,11 +42,12 @@ import numpy as np
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from arm_control.teach_transform import (  # noqa: E402
-    ARM_JOINT_NAMES, TOOL_FRAME, frame_from_dict, load_kinematics, matrix_to_rpy)
+from arm_control.kinematics import load_kinematics
+from arm_control.teach_transform import frame_from_dict, matrix_to_rpy
 
 TRAJ_VERSION = 1
 ARM_IDS = [1, 2, 3, 4, 5]
+PATH_POSITION_TOL_M = 0.005
 
 
 class PathError(RuntimeError):
@@ -129,7 +130,7 @@ def slerp(q0, q1, t: float) -> np.ndarray:
         d = -d
     d = max(-1.0, min(1.0, d))
     if d > 0.9995:
-        return q0 + t * (q1 - q0) if False else _nlerp(q0, q1, t)
+        return _nlerp(q0, q1, t)
     th = math.acos(d)
     st = math.sin(th)
     return (math.sin((1 - t) * th) / st) * q0 + (math.sin(t * th) / st) * q1
@@ -293,7 +294,7 @@ def circle_arc(T0, T_via, T1) -> tuple:
 # 生成关节轨迹
 # --------------------------------------------------------------------------
 def _ik_track(pose_fn, length, profile, q_seed_deg, kin, ori_weight: float = 0.01,
-              pos_tol: float = 2e-3) -> tuple:
+              pos_tol: float = PATH_POSITION_TOL_M) -> tuple:
     """沿 `pose_fn(u)` 按 `profile` 采样并 IK，返回 (samples, max_err, over, worst)"""
     samples = []
     seed = [float(v) for v in q_seed_deg]
@@ -303,15 +304,29 @@ def _ik_track(pose_fn, length, profile, q_seed_deg, kin, ori_weight: float = 0.0
     for k, (t, s) in enumerate(profile):
         u = 0.0 if length <= 1e-9 else max(0.0, min(1.0, s / length))
         T = pose_fn(u)
-        q = kin.inverse_kinematics(seed, T, orientation_weight=ori_weight)
+        if not np.all(np.isfinite(T)):
+            raise PathError(f"[IK_NOT_CONVERGED] 路点 {k} 含非有限位姿")
+        solve = getattr(kin, "solve_ik", None)
+        if solve:
+            result = solve(seed, T, orientation_weight=ori_weight, position_tolerance=pos_tol)
+            q = result.joint_positions_deg  # caller reports the worst residual and rejects export
+        else:
+            q = kin.inverse_kinematics(seed, T, orientation_weight=ori_weight)
+        if len(q) < len(ARM_IDS) or not np.all(np.isfinite(q)):
+            raise PathError(f"[IK_NOT_CONVERGED] 路点 {k} 产生非有限或不完整逆解")
         seed = [float(v) for v in q]
         Tk = kin.forward_kinematics(q)
         err = float(np.linalg.norm(Tk[:3, 3] - T[:3, 3]))
+        if not math.isfinite(err):
+            raise PathError(f"[IK_NOT_CONVERGED] 路点 {k} 产生非有限逆解")
         if err > max_err:
             max_err, worst = err, k
         if err > pos_tol:
             over += 1
         samples.append({"t": t, "q": [math.radians(float(v)) for v in q]})
+    if over:
+        raise PathError(f"[IK_NOT_CONVERGED] {over} 个路点超差；最差路点 {worst}，"
+                        f"误差 {max_err:.4f} m > {pos_tol:.4f} m，拒绝导出轨迹")
     return samples, max_err, over, worst
 
 
@@ -323,6 +338,7 @@ def build_traj(samples, ids=None, rate: float = 100.0, notes: str = "",
         "rate": float(rate),
         "ids": list(ids) if ids else list(ARM_IDS),
         "unit": "rad",
+        "frame": "urdf",
         "notes": notes,
         "markers": [],
         "samples": samples,
@@ -379,13 +395,19 @@ def move_circle(start_pose, via_pose, end_pose, q_seed_deg, kin=None,
 def joint_to_task(traj, kin=None) -> dict:
     """把关节轨迹映射成末端位姿序列（验证/可视化用）"""
     kin = kin or load_kinematics()
-    ids = [int(m) for m in (traj.get("ids") or ARM_IDS)]
+    if traj.get("unit", "rad") != "rad" or traj.get("joint_frame", traj.get("frame", "urdf")) != "urdf":
+        raise PathError("[TRAJ_FRAME] 正解需要 URDF 弧度关节角")
+    ids = traj.get("ids")
+    if (not isinstance(ids, list) or any(type(m) is not int for m in ids)
+            or len(ids) != len(set(ids)) or not set(ARM_IDS).issubset(ids)):
+        raise PathError("[TRAJ_JOINTS] 正解需要完整且不重复的 ID1–ID5")
     id_col = {m: k for k, m in enumerate(ids)}
     poses = []
     for s in (traj.get("samples") or []):
         q = s.get("q") or []
-        deg = [math.degrees(float(q[id_col[m]])) for m in ARM_IDS if m in id_col
-               and id_col[m] < len(q)]
+        if len(q) != len(ids) or not all(math.isfinite(float(v)) for v in q):
+            raise PathError("[TRAJ_JOINTS] 关节角列数不匹配或含非有限数")
+        deg = [math.degrees(float(q[id_col[m]])) for m in ARM_IDS]
         T = kin.forward_kinematics(deg)
         poses.append(pose_dict(T))
     return {"n": len(poses), "poses": poses}
@@ -486,7 +508,6 @@ def selftest() -> int:
 # --------------------------------------------------------------------------
 def _current_ee(args):
     """连真机/仿真读当前关节并算末端位姿（CLI 用；离线时不出调用）"""
-    from arm_control.teach_transform import ARM_JOINT_NAMES
     raise PathError("CLI 需接入 arm_control.arm.Arm；请用 --from-joints 指定起始关节角")
 
 

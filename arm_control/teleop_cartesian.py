@@ -268,6 +268,12 @@ def skew(v):
 # --------------------------------------------------------------------------
 # 逆解器（纯运动学，可离线单测）
 # --------------------------------------------------------------------------
+def task_direction_response(jacobian, task_vector, zero_response):
+    """Magnitude of the task direction projected onto the available joint inputs."""
+    length = float(np.linalg.norm(task_vector))
+    return float(np.linalg.norm(jacobian.T @ (task_vector / length))) if length > 1e-12 else zero_response
+
+
 class CartesianSolver:
     """
     5 维任务空间的阻尼最小二乘（DLS）逆解器。
@@ -714,7 +720,7 @@ class CartesianSolver:
             `dq`（np.ndarray，nv 维本帧增量）；冻结/失败时返回 `None`
             （此时 `info["frozen"]` / `info["reason"]` 已写好，`info["ok"]` 保持 False）。
         """
-        # σ 门禁按**指令方向**算（σ_cmd = ||J·û‖，û 为本帧任务单位向量），不再用
+        # σ 门禁按**指令方向**算（σ_cmd = ||Jᵀ·û‖，û 为本帧任务单位向量），不再用
         # 全方向 σ_min：软件零位是贴轴直立位形（r≈0.012），其 σ_min=0.011 被
         # 切向奇异拖低，但下/上/径向的 σ_cmd≈1.0 —— 用 σ_min 门禁会把「向下倒」
         # 这类良态指令一起冻死（2026-10-10 实测：ID2 从软件零位无法向下倒、
@@ -828,12 +834,7 @@ class CartesianSolver:
         sv = np.linalg.svd(J, compute_uv=False)
         info["sigma_min"] = float(sv[-1]) if sv.size else 0.0
 
-        xi_norm = float(np.linalg.norm(xi_task))
-        if xi_norm > 1e-12:
-            sigma = float(np.linalg.norm(J @ (xi_task / xi_norm)))
-        else:
-            sigma = info["sigma_min"]
-        info["sigma_cmd"] = sigma
+        info["sigma_cmd"] = task_direction_response(J, xi_task, info["sigma_min"])
 
         dq = self._dls_dq(q_by_id, J, xi_task, dt, info)
         if dq is None:
@@ -908,12 +909,7 @@ class CartesianSolver:
 
         sv = np.linalg.svd(J, compute_uv=False)
         info["sigma_min"] = float(sv[-1]) if sv.size else 0.0
-        xi_norm = float(np.linalg.norm(xi_task))
-        if xi_norm > 1e-12:
-            sigma = float(np.linalg.norm(J @ (xi_task / xi_norm)))
-        else:
-            sigma = info["sigma_min"]
-        info["sigma_cmd"] = sigma
+        info["sigma_cmd"] = task_direction_response(J, xi_task, info["sigma_min"])
 
         dq = self._dls_dq(q_by_id, J, xi_task, dt, info)
         if dq is None:
@@ -1311,11 +1307,11 @@ class CartesianTeleopController:
         # 夹爪：L2 张开 / R2 闭合 / 方向键 ↑↓
         grip = 0.0
         if lt >= TRIGGER_BTN_THRESHOLD:
-            grip += 1.0
-        if rt >= TRIGGER_BTN_THRESHOLD:
             grip -= 1.0
+        if rt >= TRIGGER_BTN_THRESHOLD:
+            grip += 1.0
         if hy:
-            grip += hy
+            grip -= hy
         if self.gripper_id is not None and grip:
             cur = self.arm.get_target(self.gripper_id)
             if cur is not None:

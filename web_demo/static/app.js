@@ -19,6 +19,7 @@ let limits = { pos: 12.566, vel: 50, torque: 17, kp: 500, kd: 5 };
 // Latest feedback for proportional-control grip detection
 let lastFb = { torque: 0, vel: 0, pos: 0 };
 let lastFbSeq = 0; // increments on every feedback message
+let lastFbValid = false;
 // Name of the currently running backend demo (null when idle)
 let activeDemo = null;
 // Proportional-control grip state
@@ -155,6 +156,10 @@ function handleMessage(msg) {
       $("btnGripRelease").disabled = false;
       log("info", "演示结束");
       break;
+    case "stop_unconfirmed":
+      $("btnEnable").disabled = true;
+      log("error", "停止未确认，请核对设备状态");
+      break;
     case "grip_progress":
       onGripProgress(msg);
       break;
@@ -165,6 +170,7 @@ function handleMessage(msg) {
 }
 
 function onStatus(s) {
+  lastFbValid = !!s.feedback_valid;
   backendConnected = !!s.connected;
   motorEnabled = !!s.enabled;
   currentMode = s.run_mode ?? currentMode;
@@ -180,7 +186,7 @@ function onStatus(s) {
 
   $("btnConnect").disabled = backendConnected;
   $("btnDisconnect").disabled = !backendConnected;
-  $("btnEnable").disabled = !backendConnected || motorEnabled;
+  $("btnEnable").disabled = !backendConnected || motorEnabled || s.stop_state === "unconfirmed" || s.stop_state === "stopping";
   $("btnDisable").disabled = !backendConnected || !motorEnabled;
   $("btnEStop").disabled = !backendConnected;
   $("btnStream").disabled = !backendConnected;
@@ -194,8 +200,14 @@ function onStatus(s) {
 }
 
 function onFeedback(s) {
+  lastFbValid = !!s.feedback_valid;
+  if (!s.feedback_valid || !Number.isFinite(s.position)) {
+    updateReadouts(s);
+    return;
+  }
   // Track latest feedback for proportional-control grip detection
-  lastFbSeq++;
+  if (s.feedback_sequence === lastFbSeq) return;
+  lastFbSeq = s.feedback_sequence;
   if (s.torque !== undefined) lastFb.torque = s.torque;
   if (s.velocity !== undefined) lastFb.vel = s.velocity;
   if (s.position !== undefined) lastFb.pos = s.position;
@@ -220,17 +232,19 @@ function onFeedback(s) {
 }
 
 function updateReadouts(s) {
-  if (s.position !== undefined) $("statPos").textContent = s.position.toFixed(3);
-  if (s.velocity !== undefined) $("statVel").textContent = s.velocity.toFixed(3);
-  if (s.torque !== undefined) $("statTorque").textContent = s.torque.toFixed(3);
-  if (s.iq !== undefined) $("statIq").textContent = s.iq.toFixed(3);
-  if (s.temperature !== undefined) $("statTemp").textContent = s.temperature.toFixed(1);
-  if (s.vbus !== undefined) $("statVbus").textContent = s.vbus.toFixed(1);
-
-  if (s.position !== undefined) {
+  const fields = [["position", "statPos", 3], ["velocity", "statVel", 3],
+    ["torque", "statTorque", 3], ["iq", "statIq", 3],
+    ["temperature", "statTemp", 1], ["vbus", "statVbus", 1]];
+  for (const [key, id, digits] of fields) {
+    if (key in s) $(id).textContent = Number.isFinite(s[key]) ? s[key].toFixed(digits) : "—";
+  }
+  if (Number.isFinite(s.position)) {
     $("dialPos").textContent = s.position.toFixed(3) + " rad";
     $("dialRev").textContent = (s.position / (2 * Math.PI)).toFixed(3) + " rev";
     drawDial(s.position, s.pos_ref);
+  } else {
+    $("dialPos").textContent = "无有效反馈";
+    $("dialRev").textContent = "—";
   }
 }
 
@@ -453,7 +467,11 @@ function gpPoll() {
   }
 
   // Proportional control: only when no demo is running and motor is enabled
-  if (!demoRunning && motorEnabled && backendConnected) {
+  if (!lastFbValid && gpWasActive) {
+    gpWasActive = gpL2Active = gpR2Active = false;
+    if (motorEnabled && backendConnected && !demoRunning) send({ type: "emergency_stop" });
+  }
+  if (!demoRunning && motorEnabled && backendConnected && lastFbValid) {
     const threshold = parseFloat($("gripTorqueThr").value) || 0.3;
 
     // Ensure MIT mode
@@ -825,7 +843,10 @@ function log(level, msg) {
   const line = document.createElement("div");
   line.className = "log-line " + (level || "");
   const ts = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-  line.innerHTML = `<span class="ts">${ts}</span>${msg}`;
+  const timeLabel = document.createElement("span");
+  timeLabel.className = "ts";
+  timeLabel.textContent = ts;
+  line.append(timeLabel, document.createTextNode(msg));
   el.appendChild(line);
   el.scrollTop = el.scrollHeight;
   while (el.children.length > 200) el.removeChild(el.firstChild);
@@ -839,8 +860,8 @@ let aiRecorder = null;      // MediaRecorder
 let aiRecording = false;
 let aiChunks = [];
 
-function aiSetStatus(html) {
-  $("aiStatus").innerHTML = html;
+function aiSetStatus(text) {
+  $("aiStatus").textContent = text;
 }
 
 // 录音 blob → 16kHz 单声道 WAV（DashScope ASR 可靠支持的格式）
@@ -893,9 +914,8 @@ function grabCameraFrame() {
 
 async function sendAICommand(audioWav) {
   const apiKey = $("dashscopeKey").value.trim();
-  const stored = localStorage.getItem("dashscopeKey") || "";
-  if (!apiKey && !stored) {
-    aiSetStatus('<span class="err">请先输入 DashScope API Key</span>');
+  if (!apiKey) {
+    aiSetStatus('未填写语音服务凭据');
     speak("请先输入 API Key");
     return;
   }
@@ -907,7 +927,8 @@ async function sendAICommand(audioWav) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        api_key: apiKey || stored,
+        api_key: apiKey,
+        dry_run: true,
         audio_b64: audioWav,
         image_b64: image,
         chat_model: $("chatModelInput").value.trim(),
@@ -916,7 +937,7 @@ async function sendAICommand(audioWav) {
     });
     const data = await r.json();
     if (!data.ok) {
-      aiSetStatus(`<span class="err">${data.reply}</span>`);
+      aiSetStatus(data.reply);
       speak(data.reply);
       return;
     }
@@ -925,6 +946,21 @@ async function sendAICommand(audioWav) {
       gripper_release: "释放夹爪",
       none: "无动作",
     };
+    if (data.confirmation) {
+      const label = actionNames[data.action] || data.action;
+      if (!confirm(`识别内容：${data.transcript}\n将执行：${label}\n确认提交？`)) {
+        aiSetStatus("已取消，未提交动作");
+        return;
+      }
+      const confirmed = await fetch("/api/ai_command", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmation: data.confirmation }),
+      });
+      const receipt = await confirmed.json();
+      aiSetStatus(receipt.reply);
+      log(receipt.accepted ? "info" : "warn", receipt.reply);
+      return;
+    }
     // 耗时分解：前端总耗时 = 上传+ASR+chat；帮助定位慢点
     const tm = data.timings || {};
     const parts = [];
@@ -934,23 +970,19 @@ async function sendAICommand(audioWav) {
     const feTotal = ((performance.now() - t0) / 1000).toFixed(1);
     parts.push(`全程 ${feTotal}s`);
     aiSetStatus(
-      `识别: <span class="ts-text">${data.transcript}</span>` +
+      `识别: ${data.transcript}` +
       ` → ${actionNames[data.action] || data.action} · ${data.reply}` +
-      `<br><span style="color:var(--text-dim,#8b93a5)">⏱ ${parts.join(" · ")}</span>`
+      ` · ⏱ ${parts.join(" · ")}`
     );
     log("info", `AI 指令: ${data.transcript} → ${data.action} (${parts.join(", ")})`);
     speak(data.reply || actionNames[data.action] || "完成");
   } catch (e) {
-    aiSetStatus(`<span class="err">请求失败: ${e}</span>`);
+    aiSetStatus(`请求失败: ${e}`);
   }
 }
 
 function initAIControl() {
-  // API Key 记忆
-  $("dashscopeKey").value = localStorage.getItem("dashscopeKey") || "";
-  $("dashscopeKey").addEventListener("change", () => {
-    localStorage.setItem("dashscopeKey", $("dashscopeKey").value.trim());
-  });
+  localStorage.removeItem("dashscopeKey");
 
   // 模型名记忆（留空 = 后端默认 qwen3.7-flash / qwen3-asr-flash）
   $("chatModelInput").value = localStorage.getItem("aiChatModel") || "";

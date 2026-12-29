@@ -35,6 +35,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import threading
@@ -43,13 +44,14 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from arm_control.arm import Arm
+    from arm_control.safety import SafetyViolation
     from arm_control.gravity import (
         DEFAULT_JOINT_MAP,
         DEFAULT_JOINT_SIGNS,
         load_mapping,
     )
     from arm_control.protocol import (
-        ParamIndex,
+        ARM_MOTOR_LIMITS, ParamIndex,
         arm_params_map,
         soft_limit_of,
     )
@@ -57,9 +59,10 @@ if __package__ in (None, ""):
     from arm_control.transport import ATTransport, find_at_port
 else:
     from .arm import Arm
+    from .safety import SafetyViolation
     from .gravity import DEFAULT_JOINT_MAP, DEFAULT_JOINT_SIGNS, load_mapping
     from .protocol import (
-        ParamIndex,
+        ARM_MOTOR_LIMITS, ParamIndex,
         arm_params_map,
         soft_limit_of,
     )
@@ -129,7 +132,7 @@ def motor_targets(home_q, joint_signs=None, m0=None):
     return out
 
 
-def check_problems(targets, zero_states=None):
+def check_problems(targets, zero_states=None, *, limits=None):
     """
     回零前的门禁检查，返回问题列表（空列表 = 放行）。
 
@@ -138,7 +141,7 @@ def check_problems(targets, zero_states=None):
     """
     problems = []
     for mid, tgt in sorted(targets.items()):
-        span = soft_limit_of(mid)
+        span = soft_limit_of(mid) if limits is None else limits.get(mid)
         if span is None:
             problems.append(
                 "ID{} 不在软限位表 ARM_SOFT_LIMITS 内（夹爪不参与回零）".format(mid))
@@ -275,24 +278,54 @@ def home_to(arm, targets, order=None, settle_tol=0.02, settle_vel=0.02,
         {"ok": bool, "reason": str, "reached": {mid: bool}, "watchdog": reason|None}
     """
     ids = list(order) if order else sorted(targets, reverse=True)
+    reached = dict.fromkeys(ids, False)
+
+    def reject(reason):
+        return {"ok": False, "reason": reason, "reached": reached, "watchdog": None}
+
+    if (not ids or len(ids) != len(set(ids)) or not set(ids).issubset(targets)
+            or not math.isfinite(speed) or speed <= 0
+            or (joint_timeout is not None and (not math.isfinite(joint_timeout) or joint_timeout <= 0))):
+        return reject("[HOME_INPUT] 回零关节、速度或超时无效")
+    limits = {}
+    for mid in ids:
+        try:
+            limit = arm.limiter.limit_of(mid)
+            target = float(targets[mid])
+        except (KeyError, TypeError, ValueError, AttributeError, SafetyViolation) as exc:
+            return reject(f"[HOME_LIMIT] ID{mid} 无有效限位或目标：{exc}")
+        if not math.isfinite(target) or not limit.pos_min <= target <= limit.pos_max or limit.max_vel <= 0:
+            return reject(f"[HOME_LIMIT] ID{mid} 回零目标超出当前电机行程或无允许速度")
+        limits[mid] = limit
+
+    def measured_positions():
+        fresh = getattr(arm, "fresh_positions", None)
+        feedback = arm.get_feedback() or {}
+        result = fresh(ids) if fresh else {m: (feedback.get(m) or {}).get("position_rad") for m in ids}
+        return {m: float(result[m]) for m in ids if result.get(m) is not None and math.isfinite(result[m])}
+
+    if not arm.is_enabled or len(measured_positions()) != len(ids):
+        return reject("[HOME_FEEDBACK] 未使能或无完整新鲜位置")
+
     wd = HomingWatchdog(arm, ids, hold_err=hold_err, vel_max=vel_max,
                         vel_persist=vel_persist, watch_interval=watch_interval,
                         heartbeat_timeout=heartbeat_timeout)
     wd.start()
-    reached = {mid: False for mid in ids}
     reason = None
+    old_velocities = {mid: lim.max_vel for mid, lim in limits.items()}
     try:
         for mid in ids:
-            tgt = targets[mid]
+            tgt = float(targets[mid])
+            limits[mid].max_vel = min(old_velocities[mid], speed)
             if verbose:
                 print("  [回零] ID{} → {:+.4f} rad".format(mid, tgt))
             arm.set_target(mid, tgt)
-            t0 = time.time()
+            t0 = time.monotonic()
             timeout = joint_timeout
             if timeout is None:
                 cur = (arm.get_feedback(mid) or {}).get("position_rad", 0.0)
-                timeout = max(abs(tgt - cur) / max(speed, 1e-6) * 2.0 + 3.0, 8.0)
-            while time.time() - t0 < timeout:
+                timeout = max(abs(tgt - cur) / limits[mid].max_vel * 2.0 + 3.0, 8.0)
+            while time.monotonic() - t0 < timeout:
                 if wd.reason:
                     reason = wd.reason
                     break
@@ -301,7 +334,8 @@ def home_to(arm, targets, order=None, settle_tol=0.02, settle_vel=0.02,
                         arm.get_errors()[:1] or "未知原因")
                     break
                 fb = arm.get_feedback(mid)
-                if fb is not None and abs(fb["position_rad"] - tgt) < settle_tol \
+                current = measured_positions().get(mid)
+                if current is not None and fb is not None and abs(current - tgt) < settle_tol \
                         and abs(fb["velocity_rad_s"]) < settle_vel:
                     reached[mid] = True
                     break
@@ -309,16 +343,34 @@ def home_to(arm, targets, order=None, settle_tol=0.02, settle_vel=0.02,
             if reason:
                 break
             if not reached[mid]:
-                reason = "ID{} 回零超时（{:.1f}s 未到位）".format(mid, timeout)
+                reason = "[HOME_TIMEOUT] ID{} 回零超时（{:.2f}s 未到位）".format(mid, timeout)
                 break
             if verbose:
                 fb = arm.get_feedback(mid)
                 pos = fb["position_rad"] if fb else float("nan")
                 print("        到位：实测 {:+.4f} rad（误差 {:+.4f}）".format(
                     pos, (pos - tgt) if fb else float("nan")))
+    except (Exception, KeyboardInterrupt):
+        reason = "[HOME_INTERRUPTED] 回零发生异常或被中断"
+        raise
     finally:
         wd.stop()
         wd.join(timeout=3.0)
+        try:
+            if reason and arm.is_enabled and arm.is_running:
+                positions = measured_positions()
+                if len(positions) == len(ids) and all(limits[m].pos_min <= value <= limits[m].pos_max
+                                                     for m, value in positions.items()):
+                    try:
+                        for m, value in positions.items():
+                            arm.set_target(m, value)
+                    except Exception:
+                        arm.emergency_stop(verbose=False)
+                else:
+                    arm.emergency_stop(verbose=False)
+        finally:
+            for mid, original in old_velocities.items():
+                limits[mid].max_vel = original
     return {"ok": reason is None and all(reached.values()),
             "reason": reason, "reached": reached, "watchdog": wd.reason}
 
@@ -380,7 +432,8 @@ def main(argv=None):
         return selftest()
 
     home_q = {mid: args.home[DEFAULT_JOINT_MAP[mid]] for mid in sorted(DEFAULT_JOINT_MAP)}
-    targets = motor_targets(home_q)
+    mapping = load_mapping(DEFAULT_MAPPING, require_solvable=True)
+    targets = motor_targets(home_q, joint_signs=mapping["sign"], m0=mapping["m0"])
     ids = sorted(targets)
 
     # ---- 串口 ----
@@ -418,7 +471,8 @@ def main(argv=None):
     print("  速度上限 {:.2f} rad/s，保持误差上限 {:.2f} rad".format(
         args.speed, args.hold_err))
 
-    problems = check_problems(targets, zero if not args.force else None)
+    motor_limits = {mid: ARM_MOTOR_LIMITS[mid] for mid in ids}
+    problems = check_problems(targets, zero if not args.force else None, limits=motor_limits)
     if problems:
         print("\n[拒绝回零]")
         for p_ in problems:
@@ -446,7 +500,9 @@ def main(argv=None):
     # ---- 使能 + 回零 ----
     limits = default_limits(ids=ids, max_step=args.max_step, max_vel=args.speed,
                             kp_max=args.kp_max, kd_max=args.kd_max,
-                            pos_margin=args.hold_err)
+                            pos_margin=min(args.hold_err, .05))
+    for limit in limits:
+        limit.pos_min, limit.pos_max = motor_limits[limit.mid]
     transport = ATTransport(port=port, baudrate=args.baudrate, read_only=False)
     arm = Arm(transport, limits, arm_params_map(),
               loop_hz=args.loop_hz, cmd_timeout=args.cmd_timeout)
@@ -513,9 +569,8 @@ def selftest():
     # ⚠️ 回归锁：q=0 必须落到 m0，**不是** 0。旧实现漏了 m0，本机 ID2 会偏 1.49 rad。
     m0_real = load_m0()
     tg3 = motor_targets({m: 0.0 for m in m0_real}, m0=m0_real)
-    check("q=0 ⇒ 电机目标 = m0（ID2 = −1.4924，不是 0）",
-          abs(tg3[2] + 1.4924353071795806) < 1e-6
-          and abs(tg3[1] - 2.75558) < 1e-6, str({k: round(v, 4) for k, v in tg3.items()}))
+    check("q=0 ⇒ 电机目标等于当前标定 m0，不是电机角 0",
+          tg3 == m0_real and abs(m0_real[2]) > 1e-6, str({k: round(v, 4) for k, v in tg3.items()}))
     for bad, tag in (({}, "空 m0"), ({1: 0.0}, "缺 ID2~ID5")):
         try:
             motor_targets({1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}, m0=bad)

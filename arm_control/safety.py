@@ -150,7 +150,12 @@ class SafetyLimiter:
     """
 
     def __init__(self, limits, enable_step_clamp: bool = True, log_size: int = 500):
+        limits = list(limits)
         self.limits = {lim.mid: lim for lim in limits}
+        if len(self.limits) != len(limits):
+            raise SafetyViolation("[LIMIT_CONFIG] 关节限位 ID 重复")
+        for mid in self.limits:
+            self.limit_of(mid)
         self.enable_step_clamp = enable_step_clamp
         self._last_cmd = {}
         self.records = []
@@ -172,7 +177,13 @@ class SafetyLimiter:
     def limit_of(self, mid: int) -> JointLimit:
         if mid not in self.limits:
             raise SafetyViolation("关节 ID{} 未配置安全限值，拒绝下发指令".format(mid))
-        return self.limits[mid]
+        lim = self.limits[mid]
+        if (not math.isfinite(lim.pos_min) or not math.isfinite(lim.pos_max) or lim.pos_min >= lim.pos_max
+                or not all(math.isfinite(value) and value >= 0 for value in
+                           (lim.max_step, lim.max_vel, lim.max_torque, lim.kp_max, lim.kd_max,
+                            lim.temp_max, lim.pos_margin))):
+            raise SafetyViolation(f"[LIMIT_CONFIG] ID{mid} 关节限位配置非法")
+        return lim
 
     # ------------------------------------------------------------------
     # 指令钳制
@@ -202,12 +213,11 @@ class SafetyLimiter:
             step_limit = lim.max_step
             if dt is not None and dt > 0:
                 step_limit = min(step_limit, lim.max_vel * dt)
-            delta = out["pos"] - prev
-            if abs(delta) > step_limit:
-                out["pos"] = self._clamp(
-                    mid, "step", out["pos"],
-                    prev - step_limit, prev + step_limit,
-                )
+            lo = max(lim.pos_min, prev - step_limit)
+            hi = min(lim.pos_max, prev + step_limit)
+            if lo > hi:
+                raise SafetyViolation(f"[LIMIT_ALIGNMENT] ID{mid} 上一指令与当前窗口无安全交集")
+            out["pos"] = self._clamp(mid, "step", out["pos"], lo, hi)
 
         # 3) 速度 / 前馈力矩 / 增益
         out["vel"] = self._clamp(mid, "vel", vel, -lim.max_vel, lim.max_vel)
@@ -238,7 +248,10 @@ class SafetyLimiter:
 
     def commit(self, mid, pos):
         """指令成功下发后调用，记录本帧目标作为下一帧增量钳制的基准"""
-        self._last_cmd[int(mid)] = float(pos)
+        value = float(pos)
+        if not math.isfinite(value):
+            raise SafetyViolation(f"[LIMIT_ALIGNMENT] ID{mid} 增量基准非有限")
+        self._last_cmd[int(mid)] = value
 
     def last_command(self, mid):
         """最近一帧实际下发的目标位置（无记录返回 None）"""
@@ -300,8 +313,7 @@ class SafetyLimiter:
 
         处理顺序（两种都**不放行越界运动**）：
           1. 用 ±k·2π 平移窗口把 base 圈进来（同一物理行程，只是换了个圈数）；
-          2. 平移也放不进去 → 退化为「以 base 为中心的相对窗口」（**宽度不变**），
-             并报出来提示限位表与实测不符。
+          2. 平移也放不进去 → 拒绝对齐；所有原窗口不变。
 
         ⚠️ `multi_turn=False` 的**单圈行程**关节（夹爪 ID6）**不走 2π 平移**：
            它的读数被机械行程夹在一圈之内，不存在「换圈数」。硬平移会得到
@@ -316,9 +328,7 @@ class SafetyLimiter:
         Returns:
             (moved, failed)
               moved:  {mid: ((旧lo, 旧hi), (新lo, 新hi))}  已按 2π 平移的关节
-              failed: {mid: (base, 旧lo, 旧hi)}            无法对齐的关节；
-                      看 `limit_of(mid).relative_window` 区分是「已退化为相对窗口」
-                      还是「单圈行程、窗口未动、只报警」
+            failed: {mid: (base, 旧lo, 旧hi)}            无法对齐的关节
         """
         moved, failed = {}, {}
         for mid, pos in dict(base).items():
@@ -327,7 +337,7 @@ class SafetyLimiter:
                 continue
             pos = float(pos)
             lo, hi = float(lim.pos_min), float(lim.pos_max)
-            if lo - lim.pos_margin <= pos <= hi + lim.pos_margin:
+            if math.isfinite(pos) and lo - 0.001 <= pos <= hi + 0.001:
                 continue
             if not lim.multi_turn:
                 # 单圈行程（夹爪）：窗口就是物理极限，平移无意义 → 不动窗口，只报警
@@ -337,17 +347,17 @@ class SafetyLimiter:
             hit = None
             for k in (1, -1, 2, -2):
                 cand = (lo + k * period, hi + k * period)
-                if cand[0] - lim.pos_margin <= pos <= cand[1] + lim.pos_margin:
+                if cand[0] - 0.001 <= pos <= cand[1] + 0.001:
                     hit = cand
                     break
             if hit is not None:
-                lim.pos_min, lim.pos_max = hit
                 moved[int(mid)] = ((lo, hi), hit)
                 continue
-            half = span / 2.0
-            lim.pos_min, lim.pos_max = pos - half, pos + half
-            lim.relative_window = True
             failed[int(mid)] = (pos, lo, hi)
+        if failed:
+            return {}, failed
+        for mid, (_, aligned) in moved.items():
+            self.limits[mid].pos_min, self.limits[mid].pos_max = aligned
         return moved, failed
 
     # ------------------------------------------------------------------

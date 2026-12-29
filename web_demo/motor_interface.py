@@ -16,7 +16,6 @@ unavailable.
 
 from __future__ import annotations
 
-import math
 import threading
 from typing import Protocol, runtime_checkable
 
@@ -274,19 +273,10 @@ class HardwareBackend:
         # behavioural change for the motor) and read the status response.
         if self._run_mode == MODE_MIT and getattr(self, "_enabled", False):
             pos_cmd, kp_cmd, kd_cmd, vel_cmd, torque_cmd = self._mit_last_cmd
-            try:
-                with self._lock:
-                    self._bus.write_operation_frame(
-                        motor=self.MOTOR_NAME, position=pos_cmd, kp=kp_cmd,
-                        kd=kd_cmd, velocity=vel_cmd, torque=torque_cmd,
-                    )
-                    m_pos, m_vel, m_torque, m_temp = self._bus.read_operation_frame(
-                        self.MOTOR_NAME
-                    )
-            except Exception:
-                # Motor didn't respond — fall through to parameter reads
-                # so the UI still gets a (zeroed) snapshot.
-                m_pos = m_vel = m_torque = m_temp = 0.0
+            with self._lock:
+                m_pos, m_vel, m_torque, m_temp = self._bus.write_and_read_operation_frame(
+                    self.MOTOR_NAME, pos_cmd, kp_cmd, kd_cmd, vel_cmd, torque_cmd,
+                )
             # iq ≈ torque / Kt  (Kt = TORQUE_LIMIT / 23 A for rs-00)
             kt = TORQUE_LIMIT / 23.0
             return {
@@ -299,7 +289,7 @@ class HardwareBackend:
                 "torque": m_torque,
                 "temperature": m_temp,
                 "iq": m_torque / kt if kt else 0.0,
-                "vbus": 48.0,
+                "vbus": None,
                 "pos_ref": pos_cmd,
                 "vel_ref": vel_cmd,
                 "is_hardware": True,
@@ -308,18 +298,18 @@ class HardwareBackend:
         # Non-MIT modes: use parameter reads (READ_PARAMETER). Each read is
         # a separate CAN request-response cycle; catch individually so one
         # failure doesn't prevent reporting the others.
-        def _safe_read(param, default=0.0):
+        def _optional_read(param):
             try:
                 return float(self._bus.read(self.MOTOR_NAME, param))
             except Exception:
-                return default
+                return None
 
         with self._lock:
-            pos = _safe_read(PT.MECHANICAL_POSITION)
-            vel = _safe_read(PT.MECHANICAL_VELOCITY)
-            torque = _safe_read(PT.MEASURED_TORQUE)
-            iq = _safe_read(PT.IQ_FILTERED)
-            vbus = _safe_read(PT.VBUS, 48.0)
+            pos = float(self._bus.read(self.MOTOR_NAME, PT.MECHANICAL_POSITION))
+            vel = float(self._bus.read(self.MOTOR_NAME, PT.MECHANICAL_VELOCITY))
+            torque = float(self._bus.read(self.MOTOR_NAME, PT.MEASURED_TORQUE))
+            iq = _optional_read(PT.IQ_FILTERED)
+            vbus = _optional_read(PT.VBUS)
 
         return {
             "connected": self.is_connected,
@@ -329,7 +319,7 @@ class HardwareBackend:
             "position": pos,
             "velocity": vel,
             "torque": torque,
-            "temperature": 30.0,
+            "temperature": None,
             "iq": iq,
             "vbus": vbus,
             "pos_ref": 0.0,

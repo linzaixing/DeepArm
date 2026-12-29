@@ -216,9 +216,9 @@
           <button id="btnAiRec" class="btn btn-mini" type="button">🎤 说指令</button>
         </div>
         <div class="grid2">
-          <label>DashScope API Key <i>(只存本机)</i>
+          <label>DashScope API Key <i>(仅本会话使用)</i>
             <input id="aiKey" type="password" autocomplete="off"
-                   value="sk-f2f9a568b36946d8ad4eb777bfcaa6a6" placeholder="sk-..." />
+                   placeholder="sk-..." />
           </label>
           <label>视觉用相机
             <select id="aiCamSelect">
@@ -232,10 +232,6 @@
           <div class="stat"><span>识别文本</span><b id="aiTranscript" class="small">-</b></div>
           <div class="stat"><span>意图</span><b id="aiAction">-</b></div>
         </div>
-        <label class="switch-row">
-          <input id="aiForce" type="checkbox" />
-          <span>跳过发送前确认（force）</span>
-        </label>
         <div id="aiLog" class="ai-log"></div>
         <p class="hint">语音只做「意图解析」，真正的运动仍由限幅器决定；急停按钮永远可用。</p>
 

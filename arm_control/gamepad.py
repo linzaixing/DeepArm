@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
 import time
 
 # SDL 提示（进程级环境变量，**必须在任何 SDL 子系统初始化之前**设置）：

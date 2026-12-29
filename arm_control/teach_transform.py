@@ -37,7 +37,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import math
 import os
@@ -49,16 +48,7 @@ import numpy as np
 if __package__ in (None, ""):  # 支持直接运行本文件
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-#: URDF 与工具坐标系（与 gravity.py / teleop_cartesian.py 同源）
-URDF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "urdf", "URDF_armv001_a3tip.urdf")
-TOOL_FRAME = "tool_tcp"
-
-#: 运动学链关节名（**必须**与电机 ID 1..5 一一对应，顺序即链顺序）
-ARM_JOINT_NAMES = ["first_joint", "second_joint", "third_joint",
-                   "fourth_joint", "fifth_joint"]
+from arm_control.kinematics import TOOL_FRAME, load_kinematics
 ARM_IDS = [1, 2, 3, 4, 5]
 #: 夹爪 ID（不在链上，迁移时原样保留）
 GRIPPER_ID = 6
@@ -68,37 +58,6 @@ TRAJ_VERSION = 1
 
 class TransformError(RuntimeError):
     pass
-
-
-# --------------------------------------------------------------------------
-# 运动学加载（绕过 lerobot 插件「同名命名空间目录」陷阱，直接按文件加载）
-# --------------------------------------------------------------------------
-_KIN_CACHE = {}
-
-
-def load_kinematics(urdf_path: str = None):
-    """
-    加载 `DeepArmKinematics`（纯 NumPy，独立于 lerobot 包结构）。
-
-    为什么不用 `import lerobot_robot_deeparm.deeparm_kinematics`：仓库根存在
-    同名工程目录 `lerobot_robot_deeparm/`（内含真正的包），当仓库根进 sys.path 时
-    `import lerobot_robot_deeparm` 可能命中**空壳命名空间**（项目既有教训）。
-    这里用 `importlib` 按**文件路径**加载，稳定且与插件工程解耦。
-    """
-    path = os.path.abspath(urdf_path or URDF_PATH)
-    if path in _KIN_CACHE:
-        return _KIN_CACHE[path]
-    mod_path = os.path.join(REPO_ROOT, "lerobot_robot_deeparm",
-                            "lerobot_robot_deeparm", "deeparm_kinematics.py")
-    if not os.path.isfile(mod_path):
-        raise TransformError("找不到运动学模块：{}".format(mod_path))
-    spec = importlib.util.spec_from_file_location("_deeparm_kinematics", mod_path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    kin = mod.DeepArmKinematics(path, target_frame_name=TOOL_FRAME,
-                                joint_names=list(ARM_JOINT_NAMES))
-    _KIN_CACHE[path] = kin
-    return kin
 
 
 # --------------------------------------------------------------------------
@@ -203,7 +162,7 @@ def transform_trajectory(traj: dict, target_frame, source_frame=None,
         target_frame: 目标工件系 `{"xyz":[3],"rpy":[3]}` 或 None（=回基座系）
         source_frame: 源工件系（源轨迹当初相对它示教）；None=单位阵
         kin:          `DeepArmKinematics`；None 时按 URDF 自动加载
-        pos_tol:      单点位置残差告警阈值（m）
+        pos_tol:      单点位置残差拒绝阈值（m）
         ori_weight:   IK 姿态权重（软姿态，5 自由度臂位置优先）
         keep_vel:     是否保留原样本的 v/tau 列（仅供 schema 兼容）
 
@@ -212,14 +171,19 @@ def transform_trajectory(traj: dict, target_frame, source_frame=None,
     """
     if traj.get("version") != TRAJ_VERSION:
         raise TransformError("轨迹版本不支持：{}".format(traj.get("version")))
+    joint_frame = traj.get("joint_frame", traj.get("frame", "urdf"))
+    if isinstance(joint_frame, dict):  # legacy workpiece metadata, not joint coordinates
+        joint_frame = "urdf"
+    if traj.get("unit", "rad") != "rad" or joint_frame != "urdf":
+        raise TransformError("[TRAJ_FRAME] 工件迁移要求 URDF 弧度，不能直接使用电机反馈角")
     samples = traj.get("samples") or []
     if len(samples) < 2:
         raise TransformError("轨迹样本不足（至少 2 个点）")
 
     ids = [int(m) for m in (traj.get("ids") or ARM_IDS)]
     cols = _arm_columns(ids)
-    if len(cols) < 2:
-        raise TransformError("轨迹缺少臂关节列（找到 ID {}）".format(
+    if len(cols) != len(ARM_IDS) or len(ids) != len(set(ids)):
+        raise TransformError("[TRAJ_JOINTS] 轨迹须提供不重复的全部臂关节（找到 ID {}）".format(
             [m for m, _ in cols]))
 
     F = relative_transform(source_frame, target_frame)
@@ -234,18 +198,24 @@ def transform_trajectory(traj: dict, target_frame, source_frame=None,
 
     for i, s in enumerate(samples):
         q = [float(v) for v in s["q"]]
-        if len(q) != nq:
+        if len(q) != nq or not all(math.isfinite(v) for v in q):
             raise TransformError("样本 {} 维度 {} != ids 长度 {}".format(i, len(q), nq))
         # 组装臂关节向量（ID 1..5 顺序 == 链关节顺序）
         deg = [math.degrees(q[k]) for _m, k in cols]
         T = kin.forward_kinematics(deg)
         T2 = F @ T
         init = seed_deg if seed_deg is not None else deg
-        q2 = kin.inverse_kinematics(init, T2, orientation_weight=ori_weight)
+        solve = getattr(kin, "solve_ik", None)
+        q2 = (solve(init, T2, orientation_weight=ori_weight, position_tolerance=pos_tol).joint_positions_deg
+              if solve else kin.inverse_kinematics(init, T2, orientation_weight=ori_weight))
+        if not np.all(np.isfinite(q2)):
+            raise TransformError(f"[IK_NOT_CONVERGED] 第 {i} 帧产生非有限逆解")
         seed_deg = [float(v) for v in q2]
         # 残差（位置）：IK 后 FK 与目标之差
         T_chk = kin.forward_kinematics(q2)
         err = float(np.linalg.norm(T_chk[:3, 3] - T2[:3, 3]))
+        if not math.isfinite(err):
+            raise TransformError(f"[IK_NOT_CONVERGED] 第 {i} 帧位置误差无效")
         if err > max_err:
             max_err = err
             worst_idx = i
@@ -263,10 +233,13 @@ def transform_trajectory(traj: dict, target_frame, source_frame=None,
                 ns["tau"] = list(s["tau"])
         new_samples.append(ns)
 
+    if over or not math.isfinite(max_err):
+        raise TransformError(f"[IK_NOT_CONVERGED] 工件迁移误差 {max_err:.4f} m，拒绝导出")
     out = dict(traj)
     out["samples"] = new_samples
     out["ids"] = list(ids)
     out["created"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    out["joint_frame"] = "urdf"
     out["frame"] = normalize_frame(target_frame)
     out["migration"] = {
         "source_frame": normalize_frame(source_frame),

@@ -25,6 +25,53 @@ motors in any of the four supported run modes.
 - Detailed status / fault decoding from the type-2 feedback frame (uncalibrated,
   stall, encoder fault, over-temperature, over-current, under-voltage…).
 
+## DeepArm 真机控制
+
+网页控制台默认从本机打开 `http://127.0.0.1:8010`。运动控制拒绝外部连接和跨来源浏览器请求；真机回放只接受明确标记为电机坐标、且通过实测反馈、行程、起点和自碰撞粗筛的轨迹。错误码和使用变化见[运动守卫修复清单](docs/motion-guard-fixes.md)。
+
+单电机和整臂控制共用 [Robstride 电机通信层](docs/arm-capabilities-architecture.md#真机通信层)，同一个 AT 串口由一个控制入口占用。切换入口前先断开原连接。
+
+## 对外调用：关节与运动学
+
+[DeepArm MCP](docs/deeparm-mcp.md) 提供关节状态、关节目标、正解和逆解，默认接独立的 CPU 关节仿真。应用可直接复用 `arm_control/capabilities.py`；见[仓库架构与复查记录](docs/arm-capabilities-architecture.md)。
+
+## PushT 仿真验收（只需 CPU）
+
+要看仓库中 **DeepArm 机械臂模型实际推动 T 块**，请见 [MuJoCo 三维接触仿真](docs/pusht-mujoco.md)。下文是独立的二维规划与 XR-Harness 通讯基线。
+
+在 DeepArm 仓库根目录运行。这个演示使用官方 `gym-pusht` 的平面接触仿真，不需要机械臂、相机、GPU 或模型服务。
+
+```bash
+uv run --python 3.12 --no-project --with 'gym-pusht==0.1.8' python -m arm_control.pusht_sim --scenario all
+```
+
+默认运行平移和带旋转的两组固定起始状态。每次只执行一段短推，退开后用新观测评估，再决定下一步。DeepArm 要求终态 T 块与目标轮廓的实际重叠率 **至少 99%**，高于官方环境的 95% 门槛；未通过时命令返回非零状态。
+
+命令列出每组实际派发的短推次数和总次数，候选试算、绕行、退开和仿真内部时间步不单独计数。可将 `all` 换成 `translation` 或 `rotation` 单独跑，或加 `--json` 查看每组的 `pushes` 和逐步记录。
+
+```bash
+uv run --python 3.12 --no-project --with 'gym-pusht==0.1.8' python -m unittest discover -s tests -p 'test_pusht_*.py' -v
+```
+
+测试还覆盖旧观测、观测缺失和连续无进展。这个阶段使用仿真提供的物块位姿与本地规则决策，验证任务闭环和接触规划。真实相机定位、机械臂执行和大模型大脑需要单独验收。
+
+### 让当前会话的 Agent 看图逐步指挥
+
+`arm_control/pusht_live.py` 提供画面、单步试推和单步执行。Agent 或操作者必须明确选择接触边、边上的位置、相对边内法线的方向、推程。它只处理调用方指定的那一推，**不会调用** `pusht_sim.py` 的自动候选搜索。需要在当前会话里打开生成的图并决定下一步，命令本身不调用大模型。
+
+```bash
+RUN_DIR=$(mktemp -d)
+pusht_live() { uv run --python 3.12 --no-project --with 'gym-pusht==0.1.8' python -m arm_control.pusht_live --session "$RUN_DIR/rotation.json" "$@"; }
+pusht_live start rotation --image "$RUN_DIR/step-0.png"
+pusht_live try --revision 0 --side 1 --fraction 0.48 --angle 18 --distance 38
+pusht_live push --revision 0 --side 1 --fraction 0.48 --angle 18 --distance 38 --image "$RUN_DIR/step-1.png"
+pusht_live report
+```
+
+打开图中的橙色 T 块与绿色目标轮廓，沿边上箭头从 A 到 B 选择接触位置（`fraction` 从 0 到 1）。`angle` 为屏幕上相对内法线顺时针的角度，`distance` 为仿真桌面的推程。上例只演示第一推。试推不改变正式场景；正式执行后须按新画面上的 `revision` 提交下一推。`report` 区分试推与正式执行次数，并保存简短的选择依据（`--note`）。
+
+上面的命令走 DeepArm 本地入口。要通过**官方 XR-Harness**注册仿真设备、读图和下发动作，请见 [PushT 接入 XR-Harness](docs/pusht-xr-harness.md)。该路径已用官方 Cerebellum `/mcp` 完成 5 次旋转场景短推，实际覆盖率达到 99.1358%。
+
 ## Installing
 
 ### From PyPI

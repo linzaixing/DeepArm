@@ -35,7 +35,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
 import sys
@@ -132,7 +131,7 @@ class SelfCollisionChecker:
 
     def __init__(self, kin=None, radii=None, margin: float = DEFAULT_MARGIN):
         if kin is None:
-            from arm_control.teach_transform import load_kinematics
+            from arm_control.kinematics import load_kinematics
             kin = load_kinematics()
         self.kin = kin
         self.radii = [float(r) for r in (radii or DEFAULT_BONE_RADII)]
@@ -205,14 +204,20 @@ class SelfCollisionChecker:
         """
         samples = traj.get("samples") or []
         ids = [int(m) for m in (traj.get("ids") or [1, 2, 3, 4, 5])]
+        if len(ids) != len(set(ids)) or not {1, 2, 3, 4, 5}.issubset(ids):
+            raise CollisionError(f"[TRAJ_JOINTS] 自碰撞检查要求完整且不重复的 ID1–ID5，收到 {ids}")
         id_col = {m: k for k, m in enumerate(ids)}
         poses = []
-        for s in samples:
+        for idx, s in enumerate(samples):
             q = s.get("q") or []
+            if len(q) != len(ids):
+                raise CollisionError(f"[TRAJ_JOINTS] 第 {idx} 帧关节列数 {len(q)} != {len(ids)}")
             deg = []
             for m in (1, 2, 3, 4, 5):
-                k = id_col.get(m)
-                deg.append(math.degrees(float(q[k])) if k is not None and k < len(q) else 0.0)
+                val = float(q[id_col[m]])
+                if not math.isfinite(val):
+                    raise CollisionError(f"[TRAJ_JOINTS] 第 {idx} 帧 ID{m} 非有限")
+                deg.append(math.degrees(val))
             poses.append(deg)
         res = self.check_poses(poses)
         res["safe"] = not res["collision"]
@@ -294,7 +299,7 @@ def selftest() -> int:
 # --------------------------------------------------------------------------
 def scan(n: int = 2000, seed: int = 0) -> int:
     """在软限位内随机采样 n 个位形，统计最近 clearance 分布（用于标定半径/余量）。"""
-    from arm_control.teach_transform import load_kinematics
+    from arm_control.kinematics import load_kinematics
     kin = load_kinematics()
     checker = SelfCollisionChecker(kin=kin, margin=1e9)  # 只统计，不判触发
     rng = np.random.default_rng(seed)

@@ -92,6 +92,11 @@ class DeepArmWsClient:
         """
         if self._thread is not None:
             raise DeepArmWsError("connect() 只能调用一次；请先 close()")
+        self._ready.clear()
+        self._ready_error = None
+        with self._lock:
+            self._latest = None
+            self._latest_t = 0.0
         self._closed = False
         self._thread = threading.Thread(
             target=self._run, name="deeparm-ws-client", daemon=True)
@@ -102,11 +107,16 @@ class DeepArmWsClient:
             raise DeepArmWsError(
                 "连接 {} 超时（{} s）".format(self.url, self.connect_timeout))
         if self._ready_error is not None:
+            error = self._ready_error
             self.close()
-            raise DeepArmWsError("连接 {} 失败：{}".format(self.url, self._ready_error))
+            raise DeepArmWsError("连接 {} 失败：{}".format(self.url, error))
 
         if wait_state and wait_state > 0:
-            self.wait_state(wait_state)
+            try:
+                self.wait_state(wait_state)
+            except DeepArmWsError:
+                self.close()
+                raise
 
     def close(self, timeout: float = 2.0):
         """关闭连接并回收线程"""
@@ -121,8 +131,15 @@ class DeepArmWsClient:
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
+            if thread.is_alive():
+                raise DeepArmWsError("旧 WebSocket 线程尚未退出，拒绝重新连接")
         self._thread = None
         self._ws = None
+        self._ready.clear()
+        self._ready_error = None
+        with self._lock:
+            self._latest = None
+            self._latest_t = 0.0
 
     def __enter__(self):
         self.connect()
@@ -215,6 +232,9 @@ class DeepArmWsClient:
         self._ws = ws
         self._ready.set()
         try:
+            if self._closed:
+                await ws.close()
+                return
             async for raw in ws:
                 if self._closed:
                     break
@@ -227,6 +247,9 @@ class DeepArmWsClient:
                     time.strftime("%H:%M:%S"), type(exc).__name__, exc))
         finally:
             self._ws = None
+            with self._lock:
+                self._latest = None
+                self._latest_t = 0.0
 
     def _handle(self, raw):
         if isinstance(raw, (bytes, bytearray)):

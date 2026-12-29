@@ -43,6 +43,7 @@ DeepArm 的 LeRobot `Robot` 实现 —— **Route B（官方 HIL-SERL：笛卡�
 from __future__ import annotations
 
 import io
+import math
 import time
 from collections import OrderedDict
 
@@ -225,7 +226,7 @@ class _SimBackend(_Backend):
         self.is_connected = False
 
     def connect(self, settle: float = 0.5, **kwargs):
-        from arm_web.sim_arm import SimArm
+        from arm_control.sim_arm import SimArm
         self.sim = SimArm(self._limits, loop_hz=self._loop_hz)
         # 预置到行程中点：SimArm 从 q=0 起算，而 ID3/ID5 行程不含 0，
         # 否则会被硬截断按到 pos_min 上造成「假死」（见 selftest_adapter 说明）。
@@ -487,6 +488,8 @@ class DeepArm(Robot):
 
             # 1) 绝对软限位（度）
             want_deg = float(action.get(key, self._units.to_deg(name, present_m[mid])))
+            if not math.isfinite(want_deg):
+                raise DeepArmSafetyError(f"[JOINT_TARGET] {key} 不是有限数")
             lo_d, hi_d = self._q_bounds.get(name, (-1e9, 1e9))
             if want_deg < lo_d:
                 want_deg = lo_d
@@ -590,11 +593,11 @@ class DeepArm(Robot):
     # ------------------------------------------------------------------
     @staticmethod
     def _present_of(by_id: dict, grip: dict, mid: int) -> float:
-        if mid in by_id:
-            return float(by_id[mid].get("pos") or 0.0)
-        if grip.get("id") == mid:
-            return float(grip.get("pos") or 0.0)
-        raise DeepArmError("state 中缺少电机 ID{} 的实测位置".format(mid))
+        row = by_id.get(mid, grip if grip.get("id") == mid else {})
+        measured = row.get("pos")
+        if type(measured) not in (int, float) or not math.isfinite(measured):
+            raise DeepArmSafetyError(f"[JOINT_FEEDBACK] 缺少 ID{mid} 的有效实测位置")
+        return float(measured)
 
     def _check_state(self) -> dict:
         """取状态并做安全前置检查：必须已连接、已使能、无故障、链路未停滞。"""

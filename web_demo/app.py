@@ -36,17 +36,19 @@ WebSocket protocol (JSON):
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import base64
 import json
 import math
 import os
+import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .motor_interface import (
@@ -234,6 +236,16 @@ class BackendManager:
         # Signal flag for stopping the music demo's inner control loop
         # (which runs in a worker thread and can't see asyncio.CancelledError).
         self._demo_stop_event = threading.Event()
+        self._command_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
+        self._connecting = False
+        self._motion_epoch = 0
+        self._stop_state = "idle"
+        self._feedback_cache = None
+        self._feedback_time = None
+        self._feedback_sequence = 0
+        self._voice_pending = {}
+        self._voice_revision = 0
 
     # ---------------------------------------------------- helpers
     @property
@@ -241,53 +253,51 @@ class BackendManager:
         return self.backend is not None and self.backend.is_connected
 
     def _snapshot(self) -> dict:
-        if self.backend is None:
-            return {
-                "connected": False,
-                "enabled": False,
-                "run_mode": None,
-                "mode_name": "未连接",
-                "position": 0.0,
-                "velocity": 0.0,
-                "torque": 0.0,
-                "temperature": 0.0,
-                "iq": 0.0,
-                "vbus": 0.0,
-                "pos_ref": 0.0,
-                "vel_ref": 0.0,
-                "is_hardware": False,
-                "streaming": self._streaming,
-                "demo_running": self._demo_task is not None
-                and not self._demo_task.done(),
-            }
-        try:
-            snap = self.backend.read_status()
-        except Exception as exc:
-            # Motor communication failed (timeout, port error, etc.).
-            # Report the backend as connected but with zeroed values so
-            # the UI stays responsive instead of crashing.
-            print(f"[warn] read_status failed: {exc}")
-            snap = {
-                "connected": self.backend.is_connected,
-                "enabled": getattr(self.backend, "enabled", False),
-                "run_mode": getattr(self.backend, "run_mode", 0),
-                "mode_name": "通信异常",
-                "position": 0.0,
-                "velocity": 0.0,
-                "torque": 0.0,
-                "temperature": 0.0,
-                "iq": 0.0,
-                "vbus": 0.0,
-                "pos_ref": 0.0,
-                "vel_ref": 0.0,
-                "is_hardware": getattr(self.backend, "is_hardware", False),
-            }
+        age = None if self._feedback_time is None else time.monotonic() - self._feedback_time
+        valid = self.connected and age is not None and age <= .75
+        snap = dict.fromkeys(("position", "velocity", "torque", "temperature", "iq", "vbus", "pos_ref", "vel_ref"))
+        if valid:
+            snap.update(self._feedback_cache or {})
+        mode = getattr(self.backend, "run_mode", None)
+        snap.update(connected=self.connected, enabled=getattr(self.backend, "enabled", False), run_mode=mode,
+                    mode_name=MODE_NAMES.get(mode, "未连接" if not self.connected else "未知"),
+                    is_hardware=getattr(self.backend, "is_hardware", False), feedback_valid=bool(valid),
+                    feedback_age_s=age, feedback_sequence=self._feedback_sequence)
         snap["t"] = time.perf_counter() - self._t0
         snap["streaming"] = self._streaming
+        snap["stop_state"] = self._stop_state
         snap["demo_running"] = (
             self._demo_task is not None and not self._demo_task.done()
         )
         return snap
+
+    async def status(self):
+        """Read in a worker when the bus is idle; cached snapshots never poll it."""
+        backend = self.backend
+        if (not self.connected or self._command_lock.locked() or self._stop_lock.locked()
+                or (self._demo_task is not None and not self._demo_task.done())):
+            return self._snapshot()
+        async with self._command_lock:
+            try:
+                sample = await self._demo_io(backend.read_status)
+                if not all(type(sample.get(key)) in (float, int) and math.isfinite(sample[key])
+                           for key in ("position", "velocity", "torque")):
+                    raise ValueError("无有效位置、速度或力矩反馈")
+            except Exception as exc:
+                self._feedback_cache = self._feedback_time = None
+                print(f"[warn] read_status failed: {exc}")
+            else:
+                if self.backend is backend:
+                    self._feedback_cache, self._feedback_time = sample, time.monotonic()
+                    self._feedback_sequence += 1
+        return self._snapshot()
+
+    def _invalidate_voice(self):
+        self._voice_revision += 1
+        self._voice_pending.clear()
+
+    def _clear_feedback(self):
+        self._feedback_cache = self._feedback_time = None
 
     async def _broadcast(self, message: dict) -> None:
         """Send a JSON message to every connected WebSocket client."""
@@ -312,9 +322,10 @@ class BackendManager:
         self, hardware: bool, channel: str, motor_id: int, model: str,
         interface: str = "socketcan", tty_baudrate: int = 921600,
     ) -> None:
-        if self.connected:
+        if self.backend is not None or self._connecting or self._stop_lock.locked():
             await self._log("warn", "后端已连接，请先断开")
             return
+        self._connecting = True
         try:
             backend = await asyncio.to_thread(
                 create_backend,
@@ -326,10 +337,15 @@ class BackendManager:
                 tty_baudrate=tty_baudrate,
             )
             await asyncio.to_thread(backend.connect)
+            self.backend = backend
+            self._clear_feedback()
+            self._invalidate_voice()
+            self._stop_state = "idle"
         except Exception as exc:
             await self._log("error", f"连接失败: {exc}")
             return
-        self.backend = backend
+        finally:
+            self._connecting = False
         if backend.is_hardware:
             extra = f"interface={interface}, channel={channel}"
             if interface in ("slcan", "robstride_at"):
@@ -337,29 +353,47 @@ class BackendManager:
             await self._log("info", f"已连接 (真机) model={model} id={motor_id}, {extra}")
         else:
             await self._log("info", f"已连接 (仿真器) model={model} id={motor_id}")
-        await self._broadcast({"type": "status", **self._snapshot()})
+        await self._broadcast({"type": "status", **await self.status()})
 
     async def disconnect(self) -> None:
-        await self.stop_demo()
-        self.stop_stream()
-        if self.backend is None:
+        if self._connecting or self.backend is None:
             return
-        try:
-            await asyncio.to_thread(self.backend.disconnect)
-        except Exception as exc:
-            await self._log("error", f"断开失败: {exc}")
-        self.backend = None
+        async with self._stop_lock:
+            self._motion_epoch += 1
+            if not await self.stop_demo():
+                return
+            self.stop_stream()
+            async with self._command_lock:
+                if self.backend is None or not await self._disable_backend():
+                    return
+                try:
+                    await self._demo_io(self.backend.disconnect)
+                except Exception as exc:
+                    await self._log("error", f"断开失败: {exc}")
+                    return
+                self.backend = None
+                self._clear_feedback()
         await self._log("info", "已断开")
         await self._broadcast({"type": "status", **self._snapshot()})
 
     # ---------------------------------------------------- control
     async def enable(self) -> None:
-        if not self._require():
+        if not self._require() or not self._manual_allowed(self.backend, self._motion_epoch):
+            await self._log("warn", "[MOTION_BLOCKED] 未连接、正在停止或上次停止未确认")
             return
+        backend, epoch = self.backend, self._motion_epoch
         max_retries = 3
         for attempt in range(1, max_retries + 1):
             try:
-                await asyncio.to_thread(self.backend.enable)
+                async with self._command_lock:
+                    if not self._manual_allowed(backend, epoch):
+                        return
+                    await self._demo_io(backend.enable)
+                    self._invalidate_voice()
+                    self._clear_feedback()
+                if epoch != self._motion_epoch:
+                    return
+                self._stop_state = "idle"
                 await self._log("info", "电机已使能")
                 await self._broadcast({"type": "status", **self._snapshot()})
                 return
@@ -371,21 +405,19 @@ class BackendManager:
                     await self._log("error", f"使能失败(已重试{max_retries}次): {exc}")
 
     async def disable(self) -> None:
-        if not self._require():
-            return
-        try:
-            await asyncio.to_thread(self.backend.disable)
-        except Exception as exc:
-            await self._log("error", f"失能失败: {exc}")
-            return
-        await self._log("info", "电机已失能")
-        await self._broadcast({"type": "status", **self._snapshot()})
+        await self.emergency_stop()
 
     async def set_mode(self, mode: int) -> None:
-        if not self._require():
+        if not self._require() or self._stop_lock.locked() or self._stop_state == "unconfirmed":
             return
+        backend, epoch = self.backend, self._motion_epoch
         try:
-            await asyncio.to_thread(self.backend.set_run_mode, mode)
+            async with self._command_lock:
+                if not self._manual_allowed(backend, epoch):
+                    return
+                await self._demo_io(backend.set_run_mode, mode)
+                self._invalidate_voice()
+                self._clear_feedback()
         except Exception as exc:
             await self._log("error", f"切换模式失败: {exc}")
             return
@@ -399,14 +431,21 @@ class BackendManager:
         if not self.backend.enabled:
             await self._log("warn", "电机未使能，命令被忽略")
             return
-        mode = self.backend.run_mode
+        backend, epoch = self.backend, self._motion_epoch
         try:
-            await asyncio.to_thread(self._apply_control, mode, params)
+            async with self._command_lock:
+                if not self._manual_allowed(backend, epoch) or not backend.enabled:
+                    return
+                await self._demo_io(self._apply_control, backend, backend.run_mode, params)
         except Exception as exc:
             await self._log("error", f"控制命令失败: {exc}")
 
-    def _apply_control(self, mode: int, params: dict) -> None:
-        b = self.backend
+    def _manual_allowed(self, backend, epoch):
+        return (self.backend is backend and self._motion_epoch == epoch
+                and not self._stop_lock.locked() and self._stop_state != "unconfirmed"
+                and (self._demo_task is None or self._demo_task.done()))
+
+    def _apply_control(self, b, mode: int, params: dict) -> None:
         if mode == MODE_MIT:
             b.write_operation_frame(
                 position=float(params.get("position", 0.0)),
@@ -435,16 +474,52 @@ class BackendManager:
         elif mode == MODE_CURRENT:
             b.set_target_current(iq=float(params.get("iq", 0.0)))
 
-    async def emergency_stop(self) -> None:
-        await self.stop_demo()
-        if self.backend is None:
-            return
+    async def _disable_backend(self) -> bool:
+        backend = self.backend
         try:
-            await asyncio.to_thread(self.backend.disable)
-        except Exception:
-            pass
-        await self._log("warn", "紧急停止：电机已失能")
-        await self._broadcast({"type": "status", **self._snapshot()})
+            await self._demo_io(backend.disable)
+            if backend.enabled:
+                raise RuntimeError("驱动仍报告使能")
+        except Exception as exc:
+            self._stop_state = "unconfirmed"
+            await self._log("error", f"[STOP_UNCONFIRMED] 失能未确认：{exc}")
+            return False
+        self._stop_state = "disabled"
+        return True
+
+    async def emergency_stop(self) -> bool:
+        async with self._stop_lock:
+            self._motion_epoch += 1
+            self._stop_state = "stopping"
+            self._clear_feedback()
+            self.stop_stream()
+            drained = await self.stop_demo()
+            if self.backend is None:
+                self._stop_state = "idle"
+                return False
+            try:
+                # Bound waiting for any previous command, not the lifetime of
+                # the new synchronous disable write itself.
+                await asyncio.wait_for(self._command_lock.acquire(), timeout=2)
+            except TimeoutError:
+                stopped = False
+                self._stop_state = "unconfirmed"
+                await self._log("error", "[STOP_UNCONFIRMED] 仍有总线命令在执行")
+            else:
+                try:
+                    stopped = await self._disable_backend()
+                finally:
+                    self._command_lock.release()
+            if not drained:
+                self._stop_state = "unconfirmed"
+            if stopped and drained:
+                await self._log("warn", "紧急停止：失能应答已收到")
+                await self._broadcast({"type": "demo_finished"})
+            if stopped and drained:
+                await self._broadcast({"type": "status", **self._snapshot()})
+            else:
+                await self._broadcast({"type": "stop_unconfirmed", "stop_state": "unconfirmed"})
+            return stopped and drained
 
     async def ping(self) -> None:
         """Probe the motor with a GET_DEVICE_ID frame to verify the link."""
@@ -482,7 +557,7 @@ class BackendManager:
         while self._streaming:
             try:
                 if self.backend is not None and self.backend.is_connected:
-                    snap = await asyncio.to_thread(self.backend.read_status)
+                    snap = await self.status()
                     snap["t"] = time.perf_counter() - self._t0
                     snap["type"] = "feedback"
                     snap["streaming"] = True
@@ -496,35 +571,51 @@ class BackendManager:
             await asyncio.sleep(period)
 
     # ---------------------------------------------------- demos
-    async def start_demo(self, demo: str, params: dict) -> None:
-        if not self._require():
-            return
-        await self.stop_demo()
-        if not self.backend.enabled:
-            await self._log("warn", "电机未使能，无法启动演示")
-            return
-        # Pause the streaming loop during demos. The streaming loop polls
-        # motor parameters at 10 Hz over the half-duplex serial bus, and
-        # each poll flushes the receive buffer — which would discard the
-        # OPERATION_STATUS frame the motor sends back after every MIT
-        # control frame, causing "No response from the motor".
-        self._stream_was_running = self._streaming
-        if self._streaming:
-            self.stop_stream()
-        self._demo_stop_event.clear()
-        self._demo_task = asyncio.create_task(self._run_demo(demo, params))
-        await self._broadcast({"type": "demo_started", "demo": demo})
+    async def _demo_io(self, call, *args):
+        work = asyncio.create_task(asyncio.to_thread(call, *args))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            # A cancelled coroutine is not a cancelled synchronous bus write.
+            with suppress(Exception):
+                await work
+            raise
 
-    async def stop_demo(self) -> None:
+    async def start_demo(self, demo: str, params: dict, *, voice_revision=None) -> bool:
+        if not self._require() or self._stop_lock.locked() or self._stop_state == "unconfirmed":
+            return False
+        backend, epoch = self.backend, self._motion_epoch
+        async with self._command_lock:
+            if (not self._manual_allowed(backend, epoch) or not backend.enabled
+                    or (voice_revision is not None and self._voice_revision != voice_revision)):
+                await self._log("warn", "[MOTION_BLOCKED] 演示仍占用设备、已停止或电机未使能")
+                return False
+            self._stream_was_running = self._streaming
+            if self._streaming:
+                self.stop_stream()
+            self._demo_stop_event.clear()
+            self._invalidate_voice()
+            self._clear_feedback()
+            self._demo_task = asyncio.create_task(self._run_demo(demo, params))
+        await self._broadcast({"type": "demo_started", "demo": demo})
+        return True
+
+    async def stop_demo(self) -> bool:
+        self._invalidate_voice()
+        was_stopping = self._demo_stop_event.is_set()
         self._demo_stop_event.set()
-        if self._demo_task and not self._demo_task.done():
-            self._demo_task.cancel()
-            try:
-                await self._demo_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        self._demo_task = None
-        await self._broadcast({"type": "demo_finished"})
+        task = self._demo_task
+        if task is not None and not task.done():
+            if not was_stopping:
+                task.cancel()
+            done, _ = await asyncio.wait([task], timeout=2)
+            if not done:
+                self._stop_state = "unconfirmed"
+                await self._log("error", "[STOP_UNCONFIRMED] 演示写入未退出，保留运动占用")
+                return False
+        if self._demo_task is task:
+            self._demo_task = None
+        return self._stop_state != "unconfirmed"
 
     async def _run_demo(self, demo: str, params: dict) -> None:
         period = 1.0 / DEMO_HZ
@@ -551,6 +642,8 @@ class BackendManager:
                 await self._demo_music(params, MARIO_SCORE, "超级玛丽")
             elif demo == "grip_control":
                 await self._demo_grip_control(params)
+            elif demo == "grip_release":
+                await self._run_grip_release()
             else:
                 await self._log("error", f"未知演示: {demo}")
         except asyncio.CancelledError:
@@ -559,18 +652,19 @@ class BackendManager:
             await self._log("error", f"演示异常: {exc}")
         finally:
             # zero out force-producing targets before exiting the demo
-            try:
-                if self.backend is not None and self.backend.enabled:
-                    # grip_control manages its own motor state — the hold
-                    # loop keeps position, and release handles cleanup.
-                    # Calling _safe_zero here would kill the grip force.
-                    if demo != "grip_control":
+            if not self._stop_lock.locked():
+                try:
+                    if self.backend is not None and self.backend.enabled:
                         await self._safe_zero()
-            except Exception:
-                pass
-            await self._broadcast({"type": "demo_finished"})
+                except Exception as exc:
+                    self._stop_state = "unconfirmed"
+                    await self._log("error", f"[STOP_UNCONFIRMED] 演示收尾失败：{exc}")
+            if self._stop_state != "unconfirmed" and not self._stop_lock.locked():
+                await self._broadcast({"type": "demo_finished"})
+                if self.clients:
+                    await self._broadcast({"type": "status", **self._snapshot()})
             # Resume the streaming loop if it was active before the demo.
-            if getattr(self, "_stream_was_running", False):
+            if getattr(self, "_stream_was_running", False) and not self._stop_lock.locked():
                 self._stream_was_running = False
                 self.start_stream()
 
@@ -581,18 +675,21 @@ class BackendManager:
             # Use write_and_read so the status response is consumed
             # atomically — a bare read_operation_frame would time out
             # because the motor only replies to a control frame.
-            pos, _, _, _ = await asyncio.to_thread(
+            pos, _, _, _ = await self._demo_io(
                 self.backend.write_and_read_operation_frame,
                 0.0, 0.0, 0.0, 0.0, 0.0,
             )
-            await asyncio.to_thread(
+            await self._demo_io(
                 self.backend.write_and_read_operation_frame,
                 pos, 0.0, 0.0, 0.0, 0.0,
             )
         elif mode == MODE_VELOCITY:
-            await asyncio.to_thread(self.backend.set_target_velocity, 0.0)
+            await self._demo_io(self.backend.set_target_velocity, 0.0)
         elif mode == MODE_CURRENT:
-            await asyncio.to_thread(self.backend.set_target_current, 0.0)
+            await self._demo_io(self.backend.set_target_current, 0.0)
+        elif mode in (MODE_PP, MODE_CSP):
+            if not await self._disable_backend():
+                raise RuntimeError("位置模式未确认失能")
 
     # ---- demo trajectories ----
     async def _demo_mit_sine(self, params: dict, period: float) -> None:
@@ -607,7 +704,7 @@ class BackendManager:
         # current position. read_operation_frame alone would time out
         # because the motor only emits a status frame in response to a
         # control frame.
-        start_pos, _, _, _ = await asyncio.to_thread(
+        start_pos, _, _, _ = await self._demo_io(
             self.backend.write_and_read_operation_frame,
             0.0, 0.0, 0.0, 0.0, 0.0,
         )
@@ -620,7 +717,7 @@ class BackendManager:
             omega = 2.0 * math.pi * freq
             pos_ref = start_pos + amp * math.sin(omega * t)
             vel_ref = amp * omega * math.cos(omega * t)
-            await asyncio.to_thread(
+            await self._demo_io(
                 self.backend.write_and_read_operation_frame,
                 pos_ref, kp, kd, vel_ref, 0.0,
             )
@@ -634,7 +731,7 @@ class BackendManager:
         target = max(-POS_LIMIT, min(POS_LIMIT, target))
 
         # Prime the motor to get the current position (see _demo_mit_sine).
-        start_pos, _, _, _ = await asyncio.to_thread(
+        start_pos, _, _, _ = await self._demo_io(
             self.backend.write_and_read_operation_frame,
             0.0, 0.0, 0.0, 0.0, 0.0,
         )
@@ -647,7 +744,7 @@ class BackendManager:
             t = time.perf_counter() - loop_start
             if t >= duration:
                 break
-            await asyncio.to_thread(
+            await self._demo_io(
                 self.backend.write_and_read_operation_frame,
                 target, kp, kd, 0.0, 0.0,
             )
@@ -660,10 +757,10 @@ class BackendManager:
         duration = float(params.get("duration", 6.0))
         amp = min(amp, POS_LIMIT)
 
-        snap = await asyncio.to_thread(self.backend.read_status)
+        snap = await self._demo_io(self.backend.read_status)
         start_pos = snap["position"]
         if limit_spd is not None:
-            await asyncio.to_thread(
+            await self._demo_io(
                 self.backend.move_to_position_csp, start_pos, float(limit_spd)
             )
         loop_start = time.perf_counter()
@@ -673,7 +770,7 @@ class BackendManager:
             if t >= duration:
                 break
             pos_ref = start_pos + amp * math.sin(2.0 * math.pi * freq * t)
-            await asyncio.to_thread(self.backend.move_to_position_csp, pos_ref)
+            await self._demo_io(self.backend.move_to_position_csp, pos_ref)
             await asyncio.sleep(period)
 
     async def _demo_velocity_step(self, params: dict) -> None:
@@ -682,7 +779,7 @@ class BackendManager:
         cur = params.get("limit_cur")
         await self._log("info", f"速度阶跃: {steps}")
         for vel, dwell in steps:
-            await asyncio.to_thread(
+            await self._demo_io(
                 self.backend.set_target_velocity, float(vel), acc, cur
             )
             await asyncio.sleep(float(dwell))
@@ -691,7 +788,7 @@ class BackendManager:
         steps = params.get("steps", [(0.3, 1.5), (0.0, 1.0), (-0.3, 1.5), (0.0, 1.0)])
         await self._log("info", f"电流阶跃: {steps}")
         for iq, dwell in steps:
-            await asyncio.to_thread(self.backend.set_target_current, float(iq))
+            await self._demo_io(self.backend.set_target_current, float(iq))
             await asyncio.sleep(float(dwell))
 
     async def _demo_pp_tour(self, params: dict) -> None:
@@ -701,7 +798,7 @@ class BackendManager:
         dwell = float(params.get("dwell", 1.5))
         await self._log("info", f"PP 多点巡航: {waypoints}")
         for wp in waypoints:
-            await asyncio.to_thread(
+            await self._demo_io(
                 self.backend.move_to_position_pp,
                 float(wp), vel_max, acc_set,
             )
@@ -718,6 +815,9 @@ class BackendManager:
     GRIPPER_STEP = 0.022      # rad per step (closing)
     GRIPPER_DELAY = 0.025     # 40 Hz
     GRIPPER_HOLD_KD = 3.0     # Kd for release — higher damping for smooth open
+    GRIPPER_SEARCH_TIMEOUT = 3.0
+    GRIPPER_HOLD_TIMEOUT = 8.0
+    GRIPPER_HOLD_TORQUE_LIMIT = 1.0
 
     async def _demo_grip_control(self, params: dict) -> None:
         """Force-controlled gripper grab.
@@ -735,11 +835,15 @@ class BackendManager:
         kp = float(params.get("kp", self.GRIPPER_CLOSE_KP))
         kd = float(params.get("kd", self.GRIPPER_CLOSE_KD))
         torque_threshold = float(params.get("torque_threshold", 0.3))
+        if not math.isfinite(torque_threshold) or not .1 <= torque_threshold <= self.GRIPPER_HOLD_TORQUE_LIMIT:
+            raise ValueError("[GRIP_PARAMETERS] 夹持阈值须在 0.1–1.0 Nm 内")
+        if not math.isfinite(kd) or not 0 < kd <= self.GRIPPER_HOLD_KD:
+            raise ValueError("[GRIP_PARAMETERS] 夹爪阻尼超范围")
         delay = self.GRIPPER_DELAY
 
         # Ensure MIT mode.
         if self.backend.run_mode != MODE_MIT:
-            await asyncio.to_thread(self.backend.set_run_mode, MODE_MIT)
+            await self._demo_io(self.backend.set_run_mode, MODE_MIT)
             await self._log("info", "切换到 MIT 模式")
 
         # ============================================================
@@ -753,11 +857,14 @@ class BackendManager:
         stall_count = 0
         zero_pos = 0.0
 
+        deadline = time.monotonic() + self.GRIPPER_SEARCH_TIMEOUT
         while True:
             if self._demo_stop_event.is_set():
                 break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("[GRIP_TIMEOUT] 未找到开合基准")
 
-            pos, vel, _, _ = await asyncio.to_thread(
+            pos, vel, _, _ = await self._demo_io(
                 self.backend.write_and_read_operation_frame,
                 0.0,           # position target (irrelevant — kp=0)
                 0.0,           # kp = 0 → pure velocity control
@@ -800,7 +907,7 @@ class BackendManager:
         for _ in range(5):
             if self._demo_stop_event.is_set():
                 return
-            await asyncio.to_thread(
+            await self._demo_io(
                 self.backend.write_and_read_operation_frame,
                 zero_pos, 0.0, kd, 0.0, 0.0,
             )
@@ -820,11 +927,14 @@ class BackendManager:
         grab_torque = 0.0
         prev_close_pos = 999.0  # for position-stall detection
 
+        deadline = time.monotonic() + self.GRIPPER_SEARCH_TIMEOUT
         while True:
             if self._demo_stop_event.is_set():
                 break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("[GRIP_TIMEOUT] 闭合未确认")
 
-            pos, vel, torque, _ = await asyncio.to_thread(
+            pos, vel, torque, _ = await self._demo_io(
                 self.backend.write_and_read_operation_frame,
                 0.0,               # position (irrelevant — kp=0)
                 0.0,               # kp = 0 → pure velocity control
@@ -842,6 +952,10 @@ class BackendManager:
             })
 
             step_count += 1
+            if not all(math.isfinite(value) for value in (pos, vel, torque)):
+                raise RuntimeError("[GRIP_FEEDBACK] 夹爪反馈无效")
+            if pos - zero_pos >= self.GRIPPER_CLOSE_POS - .025:
+                break  # Mechanical closure is not evidence of a held object.
 
             # After warmup, detect grasp:
             #   1. Position stall (pos change < 0.003 rad) — hard contact
@@ -858,7 +972,7 @@ class BackendManager:
                     )
                 pos_stalled = abs(pos - prev_close_pos) < 0.003
                 vel_slow = abs(vel) < self.GRIPPER_VEL * 0.6
-                if pos_stalled or vel_slow or abs(torque) >= torque_threshold:
+                if (pos_stalled or vel_slow) and torque >= torque_threshold:
                     stall_count += 1
                 else:
                     stall_count = 0
@@ -867,7 +981,7 @@ class BackendManager:
                 if stall_count >= 3:
                     grabbed = True
                     grab_pos = pos
-                    grab_torque = torque
+                    grab_torque = min(torque, self.GRIPPER_HOLD_TORQUE_LIMIT)
                     await self._log(
                         "info",
                         f"🦾 抓取成功! 位置={pos:.3f} rad "
@@ -884,8 +998,9 @@ class BackendManager:
                     # Enter hold loop: torque-hold mode — kp=0, vel=0,
                     # feedforward torque = grab_torque.  No position
                     # correction → no bounce-back.
-                    while not self._demo_stop_event.is_set():
-                        await asyncio.to_thread(
+                    deadline = time.monotonic() + self.GRIPPER_HOLD_TIMEOUT
+                    while not self._demo_stop_event.is_set() and time.monotonic() < deadline:
+                        await self._demo_io(
                             self.backend.write_and_read_operation_frame,
                             0.0,           # position (irrelevant — kp=0)
                             0.0,           # kp = 0 → no position correction
@@ -894,6 +1009,9 @@ class BackendManager:
                             grab_torque,   # feedforward torque = detected grip force
                         )
                         await asyncio.sleep(delay)
+                    if not self._demo_stop_event.is_set():
+                        grabbed = False
+                        await self._log("warn", "[GRIP_HOLD_ENDED] 保持预算结束，撤销夹持输出")
                     break
 
             # Fully closed without grabbing anything.
@@ -907,7 +1025,7 @@ class BackendManager:
             # Without this, the streaming loop's read_status() will keep
             # resending vel=GRIPPER_VEL, making proportional control
             # unresponsive.
-            await asyncio.to_thread(
+            await self._demo_io(
                 self.backend.write_and_read_operation_frame,
                 0.0, 0.0, kd, 0.0, 0.0,  # kp=0, vel=0, torque=0 → stop
             )
@@ -922,26 +1040,25 @@ class BackendManager:
             "zero_pos": zero_pos,
         })
 
-    async def grip_release(self) -> None:
-        """Release: stop grip hold, small reverse step, then zero torque."""
-        if not self._require():
-            return
-        if not self.backend.enabled:
-            await self._log("warn", "电机未使能，无法释放夹爪")
-            return
+    async def grip_release(self, *, voice_revision=None) -> bool:
+        if not self._require() or not self.backend.enabled or self._stop_lock.locked():
+            return False
+        epoch = self._motion_epoch
+        if voice_revision is not None and voice_revision != self._voice_revision:
+            return False
+        # stop_demo itself invalidates the prior voice revision.
+        next_revision = None if voice_revision is None else voice_revision + 1
+        if await self.stop_demo() and self._motion_epoch == epoch:
+            return await self.start_demo("grip_release", {}, voice_revision=next_revision)
+        return False
 
-        # Stop the grip hold loop first (sets _demo_stop_event → hold
-        # loop exits → _demo_task finishes).
-        await self.stop_demo()
-
-        # Clear the stop flag so our release loop can run.
-        self._demo_stop_event.clear()
-
+    async def _run_grip_release(self):
+        """Release is an owned demo so emergency stop can drain it too."""
         if self.backend.run_mode != MODE_MIT:
-            await asyncio.to_thread(self.backend.set_run_mode, MODE_MIT)
+            await self._demo_io(self.backend.set_run_mode, MODE_MIT)
 
         # Read current position
-        pos, vel, _, _ = await asyncio.to_thread(
+        pos, vel, _, _ = await self._demo_io(
             self.backend.write_and_read_operation_frame,
             0.0, 0.0, 0.0, 0.0, 0.0,
         )
@@ -955,7 +1072,7 @@ class BackendManager:
         while _time.perf_counter() - release_start < 1.5:
             if self._demo_stop_event.is_set():
                 break
-            pos, _, _, _ = await asyncio.to_thread(
+            pos, _, _, _ = await self._demo_io(
                 self.backend.write_and_read_operation_frame,
                 0.0,   # position (irrelevant — kp=0)
                 0.0,   # kp = 0 (velocity mode)
@@ -973,7 +1090,7 @@ class BackendManager:
             await asyncio.sleep(0.025)
 
         # Stop motor
-        actual_pos, _, _, _ = await asyncio.to_thread(
+        actual_pos, _, _, _ = await self._demo_io(
             self.backend.write_and_read_operation_frame,
             0.0, 0.0, 0.0, 0.0, 0.0,
         )
@@ -1007,7 +1124,7 @@ class BackendManager:
 
         # Ensure we're in MIT mode (required for torque feed-forward).
         if self.backend.run_mode != MODE_MIT:
-            await asyncio.to_thread(self.backend.set_run_mode, MODE_MIT)
+            await self._demo_io(self.backend.set_run_mode, MODE_MIT)
             await self._log("info", "切换到 MIT 模式")
 
         total = len(score)
@@ -1035,18 +1152,18 @@ class BackendManager:
                 await self._log("info", f"  [{i:>2}/{total}] 休止 {beats}拍")
 
             # Play the note in a worker thread (high-rate control loop).
-            await asyncio.to_thread(
+            await self._demo_io(
                 self._play_note, freq, play_dur, amplitude, control_hz,
             )
             # Brief silence between notes.
             if gap > 0 and not self._demo_stop_event.is_set():
-                await asyncio.to_thread(
+                await self._demo_io(
                     self._play_note, 0.0, gap, 0.0, control_hz,
                 )
 
         # Silence the motor.
         try:
-            await asyncio.to_thread(
+            await self._demo_io(
                 self.backend.write_and_read_operation_frame,
                 0.0, 0.0, 0.0, 0.0, 0.0,
             )
@@ -1106,19 +1223,18 @@ manager = BackendManager()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
-    # on shutdown: stop loops, disconnect
-    manager.stop_stream()
-    if manager._demo_task and not manager._demo_task.done():
-        manager._demo_task.cancel()
-    if manager.backend is not None:
-        try:
-            await asyncio.to_thread(manager.backend.disconnect)
-        except Exception:
-            pass
+    try:
+        yield
+    finally:
+        manager.stop_stream()
+        if manager.backend is not None and await manager.emergency_stop():
+            await manager.disconnect()
 
 
 app = FastAPI(title="Robstride rs-00 Web Demo", lifespan=lifespan)
+from arm_control.local_control import LocalControlGuard
+
+app.add_middleware(LocalControlGuard)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -1129,7 +1245,7 @@ async def index():
 
 @app.get("/api/status")
 async def api_status():
-    return manager._snapshot()
+    return await manager.status()
 
 
 @app.post("/api/connect")
@@ -1170,8 +1286,8 @@ async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     manager.clients.add(ws)
     # send an initial status snapshot
-    await ws.send_text(json.dumps({"type": "status", **manager._snapshot()}))
     try:
+        await ws.send_text(json.dumps({"type": "status", **manager._snapshot()}))
         while True:
             raw = await ws.receive_text()
             try:
@@ -1350,7 +1466,27 @@ def _parse_ai_action(raw: str) -> tuple[str, str]:
 
 @app.post("/api/ai_command")
 async def api_ai_command(payload: dict):
-    """语音+视觉 → 大模型决策 → 直调现有抓取/释放接口（含分环节耗时测量）"""
+    """Preview an intent, then admit only the same, once-confirmed action."""
+    if "confirmation" in payload:
+        token = payload["confirmation"]
+        pending = manager._voice_pending.pop(token, None) if isinstance(token, str) else None
+        if pending is None:
+            return {"ok": False, "executed": False, "reply": "[VOICE_CONFIRMATION] 确认无效或已使用"}
+        expires, backend, revision, action, transcript = pending
+        if (time.monotonic() >= expires or backend is not manager.backend or revision != manager._voice_revision
+                or not manager.connected or not backend.enabled or manager._stop_lock.locked()):
+            return {"ok": False, "executed": False, "reply": "[VOICE_CONFIRMATION] 设备状态已改变，请重新预览"}
+        if action == "gripper_grab":
+            admitted = await manager.start_demo("grip_control", {"torque_threshold": .5, "kp": 5.},
+                                                voice_revision=revision)
+        else:
+            admitted = await manager.grip_release(voice_revision=revision)
+        return {"ok": bool(admitted), "accepted": bool(admitted), "executed": False,
+                "transcript": transcript, "action": action,
+                "reply": "已受理，等待动作结果" if admitted else "[MOTION_BLOCKED] 设备拒绝动作"}
+    if payload.get("dry_run") is not True:
+        return {"ok": False, "executed": False, "reply": "[VOICE_CONFIRMATION] 请先预览再确认"}
+    backend, revision = manager.backend, manager._voice_revision
     api_key = str(payload.get("api_key") or "").strip() or os.environ.get(
         "DASHSCOPE_API_KEY", ""
     )
@@ -1398,32 +1534,26 @@ async def api_ai_command(payload: dict):
         return {"ok": False, "reply": f"模型调用失败: {exc}"}
     action, reply = _parse_ai_action(raw)
 
-    # 4) 执行动作 —— 直接调用现有接口（MCP 工具执行层）
-    executed = False
-    if action == "gripper_grab":
-        if not manager.connected:
-            reply = "电机未连接，无法抓取"
-        elif not manager.backend.enabled:
-            reply = "电机未使能，无法抓取"
-        else:
-            await manager.start_demo(
-                "grip_control",
-                {"torque_threshold": 0.5, "kp": 5.0},
-            )
-            executed = True
-    elif action == "gripper_release":
-        if not manager.connected:
-            reply = "电机未连接，无法释放"
-        else:
-            await manager.grip_release()
-            executed = True
-
+    token = None
+    if action != "none":
+        if (backend is not manager.backend or revision != manager._voice_revision or not manager.connected
+                or not backend.enabled or manager._stop_lock.locked()):
+            return {"ok": False, "executed": False, "reply": "[VOICE_CONFIRMATION] 设备未就绪或状态已改变"}
+        now = time.monotonic()
+        for key, item in list(manager._voice_pending.items()):
+            if item[0] <= now:
+                del manager._voice_pending[key]
+        if len(manager._voice_pending) >= 16:
+            del manager._voice_pending[next(iter(manager._voice_pending))]
+        token = secrets.token_urlsafe(20)
+        manager._voice_pending[token] = (now + 30, backend, revision, action, transcript)
     timings["total"] = round(time.perf_counter() - t0, 2)
     return {
         "ok": True,
         "transcript": transcript,
         "action": action,
-        "executed": executed,
+        "executed": False,
+        "confirmation": token,
         "reply": reply,
         "timings": timings,
     }
@@ -1433,7 +1563,8 @@ def main() -> None:
     """Run with uvicorn when executed as `python -m web_demo.app`."""
     import uvicorn
 
-    uvicorn.run("web_demo.app:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run("web_demo.app:app", host="127.0.0.1", port=8000,
+                reload=False, proxy_headers=False)
 
 
 if __name__ == "__main__":

@@ -55,12 +55,12 @@ if __package__ in (None, ""):  # 支持直接运行本文件
     from arm_control.gravity import ARM_JOINT_IDS, GravityCompensator, GravityError, load_mapping
     from arm_control.protocol import arm_params_map
     from arm_control.safety import JointLimit
-    from arm_control.transport import ATTransport, find_at_port, pyserial_available
+    from arm_control.transport import ATTransport, find_at_port
 else:
     from .gravity import ARM_JOINT_IDS, GravityCompensator, GravityError, load_mapping
     from .protocol import arm_params_map
     from .safety import JointLimit
-    from .transport import ATTransport, find_at_port, pyserial_available
+    from .transport import ATTransport, find_at_port
 
 TRAJ_VERSION = 1
 
@@ -72,6 +72,98 @@ DEFAULT_TEACH_IDS = list(ARM_JOINT_IDS)
 
 class TeachError(RuntimeError):
     pass
+
+
+def validate_motor_replay(traj, limiter, *, require_frame=False):
+    """Validate every source sample before arming or dispatching a replay."""
+    metadata = traj.get("task") or {}
+    frame = traj.get("joint_frame", traj.get("frame"))
+    if (traj.get("unit") != "rad" or frame not in (None, "motor")
+            or (frame is None and (require_frame or traj.get("ik") or metadata.get("type") in {"moveL", "moveC"}))):
+        raise TeachError("[TRAJ_FRAME] 回放要求电机坐标弧度，不能直接回放 URDF 或坐标未确认的轨迹")
+    ids = traj.get("ids")
+    if (not isinstance(ids, list) or not ids or any(type(m) is not int or m not in limiter for m in ids)
+            or len(set(ids)) != len(ids)):
+        raise TeachError("[TRAJ_JOINTS] 回放关节 ID 缺失、重复或未配置限位")
+    samples = traj.get("samples")
+    if not isinstance(samples, list) or not 2 <= len(samples) <= 100_000:
+        raise TeachError("[TRAJ_SAMPLES] 轨迹必须有 2–100000 个采样点")
+    previous = -1.0
+    for index, sample in enumerate(samples):
+        timestamp = sample.get("t") if isinstance(sample, dict) else None
+        q = sample.get("q") if isinstance(sample, dict) else None
+        if (type(timestamp) not in (int, float) or not math.isfinite(timestamp)
+                or timestamp < 0 or timestamp <= previous or timestamp > 600):
+            raise TeachError(f"[TRAJ_TIME] 第 {index} 帧时间非有限、非递增或超过 600 秒")
+        if not isinstance(q, list) or len(q) != len(ids):
+            raise TeachError(f"[TRAJ_JOINTS] 第 {index} 帧关节列数不符")
+        for mid, value in zip(ids, q):
+            limits = limiter.limit_of(mid)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise TeachError(f"[TRAJ_SAMPLES] 第 {index} 帧 ID{mid} 不是有限角度")
+            if not limits.pos_min <= value <= limits.pos_max:
+                raise TeachError(f"[TRAJ_LIMIT] 第 {index} 帧 ID{mid} 超关节窗口")
+        previous = timestamp
+    return ids
+
+
+def prepare_replay(arm, traj, *, rate=100.0, speed=1.0, smooth=False, loop=1, mapping=None):
+    """Common preflight for CLI and web, with extra measured checks on real Arm."""
+    from arm_control.arm import Arm
+
+    physical = isinstance(arm, Arm)
+    if (not math.isfinite(rate) or not 1 <= rate <= 200 or not math.isfinite(speed)
+            or not .05 <= speed <= 2 or type(loop) is not int or not 1 <= loop <= 10):
+        raise TeachError("[TRAJ_TIMING] 回放频率、速度或循环次数超范围")
+    ids = validate_motor_replay(traj, arm.limiter, require_frame=physical)
+    dense = resample_trajectory(traj, rate=rate, smooth=smooth)
+    validate_motor_replay({**traj, "samples": [{"t": t, "q": q} for t, q in dense]}, arm.limiter,
+                          require_frame=physical)
+    if not physical:
+        return ids, dense
+
+    required = set(ARM_JOINT_IDS)
+    if not required.issubset(ids) or any(arm.limiter.limit_of(m).relative_window for m in ids):
+        raise TeachError("[TRAJ_JOINTS] 真机回放必须记录全部臂轴并使用绝对限位")
+    try:
+        sign, m0 = mapping["sign"], mapping["m0"]
+        if any(sign[m] not in (-1, 1) or not math.isfinite(float(m0[m])) for m in required):
+            raise ValueError("无效标定")
+    except (TypeError, ValueError, KeyError) as exc:
+        raise TeachError("[TRAJ_CALIBRATION] 缺少有效的电机到 URDF 标定") from exc
+
+    measured = arm.fresh_positions(ids)
+    if len(measured) != len(ids):
+        raise TeachError("[TRAJ_FEEDBACK] 实测关节反馈缺失或过期")
+    if any(abs(measured[m] - v) > .02 for m, v in zip(ids, dense[0][1])):
+        raise TeachError("[TRAJ_START] 当前姿态与轨迹起点不一致；拒绝自动走到起点")
+    if loop > 1 and any(abs(a-b) > .005 for a, b in zip(dense[0][1], dense[-1][1])):
+        raise TeachError("[TRAJ_START] 非闭合轨迹不能循环回放")
+
+    from arm_control.collision import SelfCollisionChecker
+
+    checker = SelfCollisionChecker()
+    columns = {m: ids.index(m) for m in ARM_JOINT_IDS}
+
+    def check(row):
+        q = [math.degrees(sign[m] * (row[columns[m]] - m0[m])) for m in ARM_JOINT_IDS]
+        result = checker.check(q)
+        if result["collision"]:
+            raise TeachError(f"[TRAJ_COLLISION] 自碰撞粗筛拒绝：{result['min_pair_names']}")
+
+    prior = [measured[m] for m in ids]
+    check(prior)
+    for index, (t, row) in enumerate(dense):
+        if index:
+            dt = (t - dense[index - 1][0]) / speed
+            if any(abs(b-a) > (arm.limiter.limit_of(m).max_vel + .001) * dt
+                   for m, a, b in zip(ids, prior, row)):
+                raise TeachError(f"[TRAJ_TIMING] 第 {index} 帧超关节速度；请降低回放速度")
+        count = max(1, math.ceil(max(abs(b-a) for a, b in zip(prior, row)) / .012))
+        for i in range(1, count + 1):
+            check([a + (b-a)*i/count for a, b in zip(prior, row)])
+        prior = row
+    return ids, dense
 
 
 class TeachState:
@@ -322,6 +414,7 @@ def plan_trajectory(waypoints, ids=None, rate: float = 100.0,
         "rate": _rate,
         "ids": list(ids) if ids else list(DEFAULT_TEACH_IDS),
         "unit": "rad",
+        "frame": "motor",
         "notes": notes or "轨迹规划（{} 途经点）".format(len(pts)),
         "markers": mk,
         "samples": samples,
@@ -603,6 +696,7 @@ class DragTeacher:
             "rate": self.rate,
             "ids": list(self.record_ids),
             "unit": "rad",
+            "frame": "motor",
             "notes": getattr(self, "notes", ""),
             "markers": markers,
             "samples": samples,
@@ -637,7 +731,7 @@ class DragTeacher:
     # ---- 回放 ----
     def replay(self, traj, speed: float = 1.0, kp: float = 30.0, kd: float = 1.0,
                rate: float = 100.0, smooth: bool = False, loop: int = 1,
-               watchdog_timeout: float = 0.5):
+               watchdog_timeout: float = 0.5, mapping=None):
         """
         回放轨迹。
 
@@ -650,37 +744,37 @@ class DragTeacher:
         """
         if self.is_active:
             raise TeachError("请先 stop() 退出示教状态再回放")
-        ids = list(traj.get("ids") or self.ids)
-        if not ids:
-            raise TeachError("轨迹未记录关节 ID")
-
-        dense = resample_trajectory(traj, rate=rate, smooth=smooth)
+        ids, dense = prepare_replay(self.arm, traj, rate=rate, speed=speed, smooth=smooth,
+                                    loop=loop, mapping=mapping)
         if self.verbose:
             print("[回放] {} 个关节，{} 个重采样点，速度 ×{}，循环 {} 次".format(
                 len(ids), len(dense), speed, loop))
 
         self.state = TeachState.REPLAY
         try:
-            # 先对齐到轨迹起点（由限幅器缓慢逼近，不是瞬间跳）
-            q_start = dense[0][1]
-            for i, mid in enumerate(ids):
-                self.arm.set_target(mid, q_start[i], kp=kp, kd=kd)
+            fresh = getattr(self.arm, "fresh_positions", None)
+            measured = fresh(ids) if fresh else dict(zip(ids, dense[0][1]))
+            if len(measured) != len(ids) or any(abs(measured[m] - q) > .02 for m, q in zip(ids, dense[0][1])):
+                raise TeachError("[TRAJ_START] 预检后起始姿态或反馈发生变化")
+            for mid in ids:
+                self.arm.set_target(mid, measured[mid], kp=kp, kd=kd)
             time.sleep(0.3)
 
             for _ in range(max(1, loop)):
                 t_prev = 0.0
                 for t, q in dense:
-                    if not self._running and not self.arm.is_running:
-                        raise TeachError("控制循环已停止，回放中止")
-                    # 看门狗：控制循环心跳超时 → 中止
-                    if self.arm.heartbeat_age() > watchdog_timeout:
-                        raise TeachError("控制循环心跳超时，回放中止")
-                    for i, mid in enumerate(ids):
-                        self.arm.set_target(mid, q[i])
-                    dt = (t - t_prev) / max(float(speed), 1e-3)
+                    dt = (t - t_prev) / float(speed)
                     t_prev = t
                     if dt > 0:
                         time.sleep(dt)
+                    if not self._running and not self.arm.is_running:
+                        raise TeachError("控制循环已停止，回放中止")
+                    # 看门狗：控制循环心跳超时 → 中止
+                    if self.arm.heartbeat_age() > watchdog_timeout or (fresh and len(fresh(ids)) != len(ids)):
+                        self.arm.emergency_stop(verbose=False)
+                        raise TeachError("[TRAJ_FEEDBACK] 控制循环心跳或实测反馈超时，回放中止")
+                    for i, mid in enumerate(ids):
+                        self.arm.set_target(mid, q[i])
             if self.verbose:
                 print("[回放] 完成")
         finally:
@@ -884,6 +978,8 @@ def build_parser():
 
     y = sub.add_parser("replay", help="回放轨迹")
     y.add_argument("--file", required=True, help="轨迹 JSON 路径")
+    y.add_argument("--mapping", default=os.path.join(os.path.dirname(__file__), "sign_mapping.json"),
+                   help="经核对的电机方向和零位标定 JSON")
     y.add_argument("--play-speed", type=float, default=1.0, help="回放速度倍率")
     y.add_argument("--loop", type=int, default=1, help="循环次数")
     y.add_argument("--smooth", action="store_true", help="用 Catmull-Rom 平滑插值")
@@ -1034,25 +1130,32 @@ def cmd_replay(args) -> int:
     if port is None:
         print("回放必须指定 --port（不自动扫描，避免误连）")
         return 2
-    traj = DragTeacher.load(args.file)
+    from arm_control.protocol import ARM_MAX_TORQUE, ARM_MOTOR_LIMITS
+    from arm_control.safety import SafetyLimiter
+
+    try:
+        traj = DragTeacher.load(args.file)
+        mapping = load_mapping(args.mapping)
+        ids = traj.get("ids") or []
+        if not isinstance(ids, list) or any(type(mid) is not int or mid not in ARM_MOTOR_LIMITS for mid in ids):
+            raise TeachError("[TRAJ_JOINTS] 轨迹含未配置机械行程的关节")
+        if not set(ARM_JOINT_IDS).issubset(ids):
+            raise TeachError("[TRAJ_JOINTS] 真机回放需要全部臂轴")
+        limits = [JointLimit(mid=mid, name="replay", pos_min=ARM_MOTOR_LIMITS[mid][0],
+                             pos_max=ARM_MOTOR_LIMITS[mid][1], relative_window=False, multi_turn=mid != 6,
+                             max_step=min(args.max_step, .02), max_vel=min(args.speed, .5),
+                             max_torque=min(args.torque, ARM_MAX_TORQUE[mid]),
+                             kp_max=min(args.kp_max, 60.), kd_max=min(args.kd_max, 5.)) for mid in ids]
+        validate_motor_replay(traj, SafetyLimiter(limits), require_frame=True)
+    except (OSError, ValueError, TeachError, GravityError) as exc:
+        print(f"回放被拒绝：{exc}")
+        return 2
     print("[回放] 载入 {}：{} 个点，关节 {}".format(
         args.file, len(traj["samples"]), traj.get("ids")))
 
-    # 回放限位：以轨迹各关节的极值 ± 余量作为软限位
-    from arm_control.bus_quality_test import parse_ids
-    ids = list(traj.get("ids") or parse_ids(args.ids))
     tr = ATTransport(port=port, baudrate=args.baudrate, read_only=False)
     tr.open()
-    limits = []
-    for j, mid in enumerate(ids):
-        vals = [s["q"][j] for s in traj["samples"]]
-        limits.append(JointLimit(
-            mid=mid, name="replay",
-            pos_min=min(vals) - args.window, pos_max=max(vals) + args.window,
-            max_step=args.max_step, max_vel=args.speed,
-            max_torque=args.torque, kp_max=args.kp_max, kd_max=args.kd_max,
-        ))
-    from arm_control.arm import Arm
+    from arm_control.arm import Arm, ArmError
     arm = Arm(tr, limits, arm_params_map(), loop_hz=100.0)
     try:
         print("\n" + "!" * 68)
@@ -1064,8 +1167,11 @@ def cmd_replay(args) -> int:
         arm.enable(kp=args.replay_kp, kd=args.replay_kd)
         teacher = DragTeacher(arm, gravity=None, ids=ids, rate=args.rate)
         teacher.replay(traj, speed=args.play_speed, kp=args.replay_kp,
-                       kd=args.replay_kd, smooth=args.smooth, loop=args.loop)
+                       kd=args.replay_kd, smooth=args.smooth, loop=args.loop, mapping=mapping)
         return 0
+    except (TeachError, ArmError) as exc:
+        print(f"回放被拒绝：{exc}")
+        return 2
     except KeyboardInterrupt:
         print("\n中断")
         return 1

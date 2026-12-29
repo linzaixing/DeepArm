@@ -48,7 +48,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 import os
 import sys
 import threading
@@ -364,9 +363,9 @@ class TeleopController:
         # 扳机 → 夹爪（L2 张开 / R2 闭合）：当作按键，按住才动、松开即停
         grip_val = 0.0
         if lt >= TRIGGER_BTN_THRESHOLD:
-            grip_val += 1.0
-        if rt >= TRIGGER_BTN_THRESHOLD:
             grip_val -= 1.0
+        if rt >= TRIGGER_BTN_THRESHOLD:
+            grip_val += 1.0
 
         factor = self.speed_factor
         for key, mid in AXIS_TO_JOINT.items():
@@ -442,7 +441,7 @@ class TeleopController:
             self._nudge(HAT_TO_JOINT["hat_x"], hx * self.max_vel * factor * dt)
         if hy and self.gripper_id is not None:
             self._nudge(self.gripper_id,
-                        hy * self.gripper_vel * factor * dt)
+                        -hy * self.gripper_vel * factor * dt)
 
     # ---- 退出回零 ----
     def prepare_exit_home(self, targets: dict, speed: float = 0.15) -> dict:
@@ -852,24 +851,24 @@ def selftest() -> int:
     ctrl2._tick(0.1)
     check("死区内无增量", all(abs(v) < 1e-12 for v in arm2.t.values()), arm2.t)
 
-    # R2 全按 → 夹爪闭合（ID6 负增量）；不再动 ID5
+    # R2 全按 → 夹爪闭合（ID6 正增量）；不再动 ID5
     arm3 = _FakeArm()
     st3 = gp.GamepadState(axes=[0.0, 0.0, 0.0, 0.0, -1.0, 1.0], buttons=[0] * 11, connected=True)
     ctrl3 = TeleopController(arm3, _FakePad(st3), gripper_id=6,
                              max_vel=0.5, verbose=False)
     ctrl3._tick(0.1)
-    check("R2 → 夹爪闭合（ID6 负增量）",
-          abs(arm3.t[6] + 0.015) < 1e-9, arm3.t[6])
+    check("R2 → 夹爪闭合（ID6 正增量）",
+          abs(arm3.t[6] - ctrl3.gripper_vel * ctrl3.speed_factor * .1) < 1e-9, arm3.t[6])
     check("R2 不再动 ID5", abs(arm3.t[5]) < 1e-12, arm3.t[5])
 
-    # L2 全按 → 夹爪张开（ID6 正增量）
+    # L2 全按 → 夹爪张开（ID6 负增量）
     arm4 = _FakeArm()
     st4 = gp.GamepadState(axes=[0.0, 0.0, 0.0, 0.0, 1.0, -1.0], buttons=[0] * 11, connected=True)
     ctrl4 = TeleopController(arm4, _FakePad(st4), gripper_id=6,
                              max_vel=0.5, verbose=False)
     ctrl4._tick(0.1)
-    check("L2 → 夹爪张开（ID6 正增量）",
-          abs(arm4.t[6] - 0.015) < 1e-9, arm4.t[6])
+    check("L2 → 夹爪张开（ID6 负增量）",
+          abs(arm4.t[6] + ctrl4.gripper_vel * ctrl4.speed_factor * .1) < 1e-9, arm4.t[6])
     check("L2 不再动 ID5", abs(arm4.t[5]) < 1e-12, arm4.t[5])
 
     # 未启用夹爪（gripper_id=None）时扳机不动 ID6
@@ -946,10 +945,10 @@ def selftest() -> int:
     check("方向键 ←→ 不影响 ID6", abs(a9.t[6]) < 1e-12 and abs(a10.t[6]) < 1e-12)
 
     a11, _ = _dpad_arm((0, 1), ids=(1, 2, 3, 4, 5, 6), gripper_id=6)
-    check("方向键 ↑ → ID6 正增量（0.3×档2×dt）",
-          abs(a11.t[6] - 0.3 * 0.5 * 0.1) < 1e-9, a11.t[6])
+    check("方向键 ↑ → ID6 张开（负增量）",
+          abs(a11.t[6] + 0.3 * 0.5 * 0.1) < 1e-9, a11.t[6])
     a12, _ = _dpad_arm((0, -1), ids=(1, 2, 3, 4, 5, 6), gripper_id=6)
-    check("方向键 ↓ → ID6 负增量", abs(a12.t[6] + 0.015) < 1e-9, a12.t[6])
+    check("方向键 ↓ → ID6 闭合（正增量）", abs(a12.t[6] - 0.015) < 1e-9, a12.t[6])
     a13, _ = _dpad_arm((0, 1), ids=(1, 2, 3, 4, 5, 6), gripper_id=None)
     check("未启用夹爪（gripper_id=None）时 ↑↓ 不动 ID6",
           abs(a13.t[6]) < 1e-12, a13.t[6])

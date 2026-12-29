@@ -1258,7 +1258,7 @@ def selftest() -> int:
 
         # 7) 负载：RNEA 增量 == 解析点质量力矩（独立交叉验证）
         try:
-            from arm_control.teach_transform import load_kinematics
+            from arm_control.kinematics import load_kinematics
             kin = load_kinematics()
         except Exception as exc:  # noqa: BLE001
             kin = None

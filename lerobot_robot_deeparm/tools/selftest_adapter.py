@@ -20,7 +20,6 @@ D. **收敛性**：下发一个界内 +0.02 的目标，1 s 内应到位（验�
 
 from __future__ import annotations
 
-import os
 import random
 import sys
 import time
@@ -39,9 +38,8 @@ except Exception:  # noqa: BLE001
     pass
 
 from arm_control.protocol import ARM_MOTOR_LIMITS  # noqa: E402
-from arm_web.sim_arm import SimArm  # noqa: E402
+from arm_control.sim_arm import SimArm  # noqa: E402
 from lerobot_robot_deeparm.deeparm_limits import (  # noqa: E402
-    ARM_IDS,
     GRIPPER_ID,
     build_rl_limits,
     rl_bounds,

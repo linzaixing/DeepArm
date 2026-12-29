@@ -233,6 +233,7 @@
     S.connected = !!st.connected;
     S.mode = st.mode || "sim";
     S.enabled = !!st.enabled;
+    S.stopState = st.stop_state || "idle";
     S.compliant = !!st.compliant;
     // 笛卡尔模式以服务端为准：□ 切换被后端拒绝（无映射/未使能/柔顺/逆解不可用）时自动回滚
     if (typeof st.cart_mode === "boolean") {
@@ -263,7 +264,8 @@
     mb.className = "badge " + (S.mode === "hardware" ? "badge-hw" : "badge-sim");
 
     const eb = $("enableBadge");
-    eb.textContent = S.enabled ? "已使能" : "未使能";
+    eb.textContent = S.stopState === "unconfirmed" ? "停止未确认" :
+      S.stopState === "requested" ? "已请求失能" : S.enabled ? "已使能" : "未使能";
     eb.className = "badge " + (S.enabled ? "badge-on" : "badge-off");
 
     $("hbBadge").textContent = "心跳: " + fmt3(st.heartbeat_age) + " s";
@@ -812,7 +814,15 @@
 
   function visionSetHint(text, isErr) {
     const el = $("visionHint");
-    el.innerHTML = isErr ? '<span class="err">' + text + '</span>' : text;
+    if (!isErr) {
+      el.textContent = text;
+      return;
+    }
+    el.textContent = "";
+    const span = document.createElement("span");
+    span.className = "err";
+    span.textContent = text;
+    el.appendChild(span);
   }
 
   function visionPresetName() { return $("visionPreset").value; }
@@ -1071,7 +1081,6 @@
   // 前端只负责录音（WAV 16k）、展示与播报，**不做任何意图判断**。
   const AI_KEY_STORE = "armWebQwenKey";
   //: 默认 DashScope API Key（用户自有本地工具，直接预填；**请勿外传/勿提交到公开仓库**）
-  const AI_KEY_DEFAULT = "sk-f2f9a568b36946d8ad4eb777bfcaa6a6";
 
   /** 同机可用的安全上下文地址（浏览器只在 https / localhost 下允许录音） */
   function localSecureUrl() {
@@ -1098,7 +1107,7 @@
     return "";
   }
 
-  function aiSetStatus(html) { $("aiStatus").innerHTML = html; }
+  function aiSetStatus(text) { $("aiStatus").textContent = text; }
 
   function aiLogLine(level, msg) {
     const el = $("aiLog");
@@ -1212,19 +1221,18 @@
     if (tm.asr != null) parts.push("识别 " + tm.asr + "s");
     if (tm.chat != null) parts.push("解析 " + tm.chat + "s");
     parts.push("全程 " + ((performance.now() - t0) / 1000).toFixed(1) + "s");
-    const ts = '<span class="ts-text">⏱ ' + parts.join(" · ") + '</span>';
+    const ts = '⏱ ' + parts.join(" · ");
     const act = (data.intent && data.intent.action) || "?";
 
     if (!data.ok) {
-      aiSetStatus('<span class="err">' + data.reply + '</span><br>' + ts);
+      aiSetStatus(data.reply + ' · ' + ts);
       aiLogLine("error", data.reply);
       speak(data.reply);
       return;
     }
     if (act === "reject") {
-      aiSetStatus('<span class="err">✖ 已拒绝</span> <span class="ts-text">' +
-                  (data.transcript || "-") + '</span> → ' + intentText(data.intent) +
-                  '<br>' + data.reply + '<br>' + ts);
+      aiSetStatus('✖ 已拒绝 ' + (data.transcript || "-") + ' → ' + intentText(data.intent) +
+                  ' · ' + data.reply + ' · ' + ts);
       aiLogLine("error", "「" + data.transcript + "」→ " + intentText(data.intent) +
                 "：" + data.reply);
       speak(data.reply);
@@ -1232,9 +1240,8 @@
     }
     // executed=false 必须显眼：那是「听懂了但没动」（未使能/未就绪/纯查询）
     aiSetStatus(
-      (data.executed ? '<span class="ok">✔ 已执行</span>' : '<span class="err">✖ 未执行</span>') +
-      ' <span class="ts-text">' + (data.transcript || "-") + '</span> → ' +
-      intentText(data.intent) + '<br>' + data.reply + '<br>' + ts);
+      (data.executed ? '✔ 已提交 ' : '✖ 未执行 ') + (data.transcript || "-") + ' → ' +
+      intentText(data.intent) + ' · ' + data.reply + ' · ' + ts);
     aiLogLine(data.executed ? "ok" : "warn",
               "「" + data.transcript + "」→ " + intentText(data.intent) + "：" + data.reply);
     speak(data.reply);
@@ -1243,64 +1250,48 @@
   /**
    * 语音链路（两阶段确认）
    *
-   * 勾了「跳过发送前确认」：一次 POST 直接执行（不预览意图，省掉一次模型调用）。
-   * 否则：先 `dry_run=true` 让服务端用 `DryVoiceController` 把意图翻译成
+   * 先 `dry_run=true` 让服务端用 `DryVoiceController` 把意图翻译成
    * 「将执行：…」（**一步都不动**），拿到真实 `intent` 后再决定要不要真执行。
    *
    * 为什么必须先预览：链路上有两处会出错 —— ASR 会听错、LLM 会理解错，而
    * `grab` 是真的会动（探针 + 伺服 + 合爪），`jog/grip/home` 也会动。旧实现是在
    * **录音前**问一句「可能触发运动，确认发送？」，可那时用户还不知道模型听成了
    * 什么，等于让人签一张空白纸；现在改成对着**已解析的意图**确认。
-   * ⚠️ 第二轮只发 `text`（复用第一轮的 transcript），**不重复跑 ASR**。
+   * 第二轮只提交一次性确认令牌，执行已确认的意图，不再调用模型。
    */
   async function sendVoice(audioB64) {
-    const key = $("aiKey").value.trim() || localStorage.getItem(AI_KEY_STORE) || "";
+    const key = $("aiKey").value.trim();
     if (!key) {
-      aiSetStatus('<span class="err">请先在语音卡片里填写 DashScope API Key</span>');
+      aiSetStatus('未填写语音服务凭据');
       speak("请先填写 API Key");
       return;
     }
-    const force = $("aiForce").checked;
     const cam = $("aiCamSelect").value;
     const t0 = performance.now();
     $("btnAiRec").disabled = true;
     try {
-      let body;
-      if (force) {
-        aiSetStatus("识别并执行中…（已勾「跳过发送前确认」：不预览意图，直接执行）");
-        body = { api_key: key, cam: cam, audio_b64: audioB64 };
-      } else {
-        aiSetStatus("识别并预览意图中…（这一步不会动机械臂）");
-        const dry = await voicePost({ api_key: key, cam: cam, dry_run: true,
-                                      audio_b64: audioB64 }, 30000);
-        $("aiTranscript").textContent = dry.transcript || "-";
-        $("aiAction").textContent = intentText(dry.intent);
-        if (!dry.ok) { renderVoiceResult(dry, t0); return; }
-        const act = (dry.intent && dry.intent.action) || "?";
-        if (!VOICE_READONLY_ACTIONS.includes(act) &&
-            !confirm("识别结果：\n　" + (dry.transcript || "-") + "\n" +
-                     "解析为：" + intentText(dry.intent) + "\n\n" +
-                     dry.reply + "\n\n确认执行？（勾「跳过发送前确认」可不再询问）")) {
-          aiSetStatus('<span class="err">✖ 已取消</span>（模型已解析但**未执行**）：' +
-                      (dry.reply || ""));
-          aiLogLine("warn", "用户取消执行：" + intentText(dry.intent));
-          return;
-        }
-        if (act === "reject") {
-          // 已判定拒绝：再发一次只会得到同样的回复，还白花一次模型调用
-          renderVoiceResult(dry, t0);
-          return;
-        }
-        aiSetStatus("执行中…");
-        body = { api_key: key, cam: cam, text: dry.transcript };
+      aiSetStatus("识别并预览意图中…（这一步不会动机械臂）");
+      const dry = await voicePost({ api_key: key, cam: cam, dry_run: true,
+                                    audio_b64: audioB64 }, 30000);
+      $("aiTranscript").textContent = dry.transcript || "-";
+      $("aiAction").textContent = intentText(dry.intent);
+      if (!dry.ok || !dry.confirmation) { renderVoiceResult(dry, t0); return; }
+      const act = (dry.intent && dry.intent.action) || "?";
+      if (!VOICE_READONLY_ACTIONS.includes(act) &&
+          !confirm("识别结果：\n　" + (dry.transcript || "-") + "\n" +
+                   "解析为：" + intentText(dry.intent) + "\n\n" + dry.reply + "\n\n确认执行？")) {
+        aiSetStatus('✖ 已取消（未执行）：' + (dry.reply || ""));
+        aiLogLine("warn", "用户取消执行：" + intentText(dry.intent));
+        return;
       }
+      aiSetStatus("执行中…");
       // 用 60s：抓取意图背后是完整的视觉伺服（自带 20s 总超时）+ 一次模型调用
-      renderVoiceResult(await voicePost(body, 60000), t0);
+      renderVoiceResult(await voicePost({ confirmation: dry.confirmation }, 60000), t0);
     } catch (e) {
       const msg = (e && e.name === "AbortError")
         ? "请求超时已中止（伺服可能仍在跑：可用「急停」或先看告警面板）"
         : ("请求失败：" + e);
-      aiSetStatus('<span class="err">' + msg + '</span>');
+      aiSetStatus(msg);
       aiLogLine("error", msg);
     } finally {
       $("btnAiRec").disabled = false;
@@ -1321,7 +1312,7 @@
     }
     const blocked = recordingBlockedReason();
     if (blocked) {
-      aiSetStatus('<span class="err">' + blocked + '</span>');
+      aiSetStatus(blocked);
       return;
     }
     // ⚠️ 这里**不再**问「确认发送」：那时用户还不知道模型听成了什么（等于签空白纸）。
@@ -1370,7 +1361,7 @@
   function syncButtons() {
     $("btnConnect").disabled = S.connected;
     $("btnDisconnect").disabled = !S.connected;
-    $("btnEnable").disabled = !S.connected || S.enabled;
+    $("btnEnable").disabled = !S.connected || S.enabled || S.stopState === "unconfirmed";
     $("btnDisable").disabled = !S.connected || !S.enabled;
     $("btnSetWindow").disabled = !S.connected;
     $("btnHome").disabled = !S.connected;
@@ -1502,7 +1493,8 @@
       const meta = document.createElement("div");
       meta.className = "traj-meta";
       meta.textContent = (f.created || "") + " · " + (f.n != null ? f.n : 0) +
-        " 点 · ID[" + (f.ids || []).join(",") + "]";
+        " 点 · ID[" + (f.ids || []).join(",") + "]" +
+        (f.hardware_replayable === false ? " · 缺坐标标识(真机拒放)" : "");
       info.appendChild(nm);
       info.appendChild(meta);
 
@@ -1993,11 +1985,8 @@
     $("btnVisionGrab").addEventListener("click", visionGrab);
 
     // ---- 语音 ----
-    // 默认填入内置 Key（用户本机使用）；用户改过就用 localStorage 里的值
-    $("aiKey").value = localStorage.getItem(AI_KEY_STORE) || AI_KEY_DEFAULT;
-    $("aiKey").addEventListener("change", () => {
-      localStorage.setItem(AI_KEY_STORE, $("aiKey").value.trim());
-    });
+    // Remove cached credentials from older versions; do not persist a new value.
+    localStorage.removeItem(AI_KEY_STORE);
     $("btnAiRec").addEventListener("click", toggleRecord);
     // 开页就说明「录音为什么不可用」，避免用户点了「说指令」才发现
     const recBlocked = recordingBlockedReason();

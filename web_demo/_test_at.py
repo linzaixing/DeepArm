@@ -7,7 +7,6 @@ the AT protocol implementation is working correctly.
 """
 
 import sys
-import time
 
 from robstride_dynamics.bus import RobstrideATSerialBus
 from robstride_dynamics.protocol import CommunicationType
