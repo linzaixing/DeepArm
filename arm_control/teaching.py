@@ -675,7 +675,16 @@ class DragTeacher:
                         if not f or f.get("position_rad") is None:
                             ok = False  # 反馈缺失，本帧丢弃
                             break
-                        q.append(f["position_rad"])
+                        pos = f["position_rad"]
+                        if getattr(self.arm, "engine", None) == "mujoco":
+                            # A compliant simulated joint stop can deflect by
+                            # a fraction of a degree. Record an executable
+                            # boundary target; raw measured feedback stays intact.
+                            lim = self.arm.limiter.limit_of(mid)
+                            bounded = min(lim.pos_max, max(lim.pos_min, pos))
+                            if abs(pos - bounded) <= .005:
+                                pos = bounded
+                        q.append(pos)
                         v.append(f.get("velocity_rad_s") or 0.0)
                         tau.append(f.get("torque_nm") or 0.0)
                     if ok:

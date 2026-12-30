@@ -94,7 +94,8 @@ from arm_control.vision import (
 )
 
 from .grasp import GRIP_KD, GRIP_KP, CameraPixelSource, GraspRunner, SyntheticScene
-from arm_control.sim_arm import SimArm
+from arm_control.kinematics import GRIPPER_TIP_FRAME
+from arm_control.mujoco_arm import MujocoGravityCompensator, create_sim_arm
 
 if CV2_AVAILABLE:  # pragma: no cover - 取决于环境
     import cv2
@@ -667,6 +668,7 @@ class ArmWebManager:
         #: tool_tcp 位置，即夹爪尖端）。退出 RCM / 断开 / 失能 / 急停时清空。
         #: 求解器本体不存状态（`step_rcm` 每帧由参数传入），这里只是会话级的锚点。
         self._rcm_pivot = None
+        self._rcm_solver = None
 
         # ---- 电机温度报警 ----
         #: 当前处于报警态的电机 id 集合（含 ID6）。**只在集合发生变化时才推事件**，
@@ -1119,7 +1121,6 @@ class ArmWebManager:
                                        "（本机已有辨识结果：arm_control/sign_mapping.json）")
         else:
             # 仿真：位置本来就以虚拟 q=0 起算，不套用真机的零位偏移
-            gravity = GravityCompensator(ratio=float(ratio))
             self._mapping = {"sign": {m: 1.0 for m in ARM_IDS},
                              "m0": {m: 0.0 for m in ARM_IDS}}
 
@@ -1147,9 +1148,11 @@ class ArmWebManager:
                 for m in sorted(ARM_MOTOR_LIMITS)))
         else:
             center = {mid: 0.0 for mid in ARM_IDS + [GRIPPER_ID]}
-            self.arm = SimArm(build_limits(center, DEFAULT_WINDOW), loop_hz=100.0)
+            self.arm = create_sim_arm(build_limits(center, DEFAULT_WINDOW), loop_hz=100.0)
+            gravity = (MujocoGravityCompensator(ratio) if self.arm.engine == "mujoco"
+                       else GravityCompensator(ratio=float(ratio)))
             self.mode = "sim"
-            await self.log("info", "仿真模式已连接（无硬件，安全逻辑与真机同源）")
+            await self.log("info", f"仿真模式已连接（{self.arm.engine}）")
 
         self._home = {}
         self._compliant = False
@@ -1543,7 +1546,11 @@ class ArmWebManager:
                     await self.log("warn", "ID{} 实测 {:+.3f} 不在行程 [{:+.3f},{:+.3f}] 内，"
                                            "保持原限位".format(mid, pos, lim.pos_min, lim.pos_max))
                     continue
-            lim.pos_min, lim.pos_max = lo, hi
+            if self.mode == "sim" and self.arm.engine == "mujoco" and lim.relative_window:
+                if not self.arm.set_joint_window(mid, lo, hi):
+                    await self.log("warn", "ID{} 无可用的仿真活动窗口，保持原限位".format(mid))
+            else:
+                lim.pos_min, lim.pos_max = lo, hi
         self._window = window
         await self.log("info", "活动窗口已收窄：当前位姿 ±{:.3f} rad（不超过实测全行程）".format(window))
         await self.broadcast(self.snapshot())
@@ -1571,6 +1578,17 @@ class ArmWebManager:
             raise ValueError("关节目标必须是有限数")
         self.arm.set_target(mid, value)
 
+    def _increment_target(self, mid, delta):
+        target = self.arm.get_target(mid)
+        if target is None:
+            return
+        delta = float(delta)
+        if not math.isfinite(delta):
+            raise ValueError("关节增量必须是有限数")
+        limit = self.arm.limiter.limit_of(mid)
+        base = min(limit.pos_max, max(limit.pos_min, target))
+        self.arm.set_target(mid, min(limit.pos_max, max(limit.pos_min, base + delta)))
+
     async def jog(self, mid, delta):
         if not self.enabled:
             return
@@ -1588,11 +1606,8 @@ class ArmWebManager:
             await self.set_compliant(False)
             if self._compliant:      # 退出失败（无反馈）→ 不点动，避免假动作
                 return
-        cur = self.arm.get_target(mid)
-        if cur is None:
-            return
         try:
-            self.arm.set_target(mid, cur + float(delta))
+            self._increment_target(mid, delta)
         except Exception as exc:  # noqa: BLE001
             await self.log("error", "点动失败 ID{}：{}".format(mid, exc))
 
@@ -2069,7 +2084,7 @@ class ArmWebManager:
         if self.mode == "hardware" and self._cart_mapping_ok():
             mp = self._mapping or {}
             soft = cart_soft_limits_from_motor(mp["sign"], mp["m0"])
-        solver = CartesianSolver(sigma_freeze=0.0, soft_limits=soft)
+        solver = CartesianSolver(sigma_freeze=0.0, soft_limits=soft, use_numpy=self.mode == "sim")
         if not solver.available:
             self._cart_error = "逆解不可用：{}".format(solver.load_error)
             return None
@@ -2545,8 +2560,15 @@ class ArmWebManager:
         mp = self._mapping or {}
         self._cart_sign = {m: float(mp["sign"][m]) for m in ARM_IDS}
         self._cart_m0 = {m: float(mp["m0"][m]) for m in ARM_IDS}
-        # 固定点 = **进入时刻**的 tool_tcp 位置（base_link 世界系）。位形门禁已
-        # 校验当前 tcp 在工作空间盒附近（超出 ≤ CART_WORKSPACE_RECOVER）。
+        # The simulated tip is the midpoint of the two distal jaw faces.
+        # The hardware entry retains its existing calibrated control frame.
+        solver = self._cart_solver
+        if self.mode == "sim":
+            solver = self._urdf_solver()
+            if solver is None:
+                await self.log("warn", "夹爪尖端运动学不可用，拒绝进入定点旋转")
+                await self.broadcast(self.snapshot())
+                return
         fb = self.arm.get_feedback()
         q = {}
         for mid in ARM_IDS:
@@ -2559,7 +2581,9 @@ class ArmWebManager:
                 return
             q[mid] = self._cart_sign[mid] * (float(m) - self._cart_m0[mid])
         try:
-            p_piv, _R = self._cart_solver.fk(q)
+            p_piv, _R = solver.fk(q)
+            if solver.workspace_excess(p_piv, self._cart_cfg["box"]) > CART_WORKSPACE_RECOVER:
+                raise ValueError("固定点超出工作空间")
         except Exception as exc:  # noqa: BLE001
             await self.log("error", "定点旋转：正解固定点失败：{}: {}".format(
                 type(exc).__name__, exc))
@@ -2568,13 +2592,13 @@ class ArmWebManager:
             await self.broadcast(self.snapshot())
             return
         self._rcm_pivot = [float(p_piv[0]), float(p_piv[1]), float(p_piv[2])]
+        self._rcm_solver = solver
         self._rcm_mode = True
         await self.log("info", "已进入定点旋转（RCM）模式：固定点 p=({:+.3f}, {:+.3f}, {:+.3f})"
-                               "（进入时刻夹爪尖端），摇杆/轮盘控制姿态绕它旋转"
-                               "（角速度上限 {:.2f} rad/s；tcp 本身可以出工作空间盒，"
-                               "固定点不动才是约束）".format(
-                                   self._rcm_pivot[0], self._rcm_pivot[1],
-                                   self._rcm_pivot[2], RCM_ANG_VEL))
+                               "（{}），摇杆/轮盘控制姿态绕它旋转（角速度上限 {:.2f} rad/s）".format(
+                                    self._rcm_pivot[0], self._rcm_pivot[1],
+                                    self._rcm_pivot[2], "模型两爪尖中心" if self.mode == "sim" else "工具参考点",
+                                    RCM_ANG_VEL))
         await self.broadcast(self.snapshot())
 
     def _rcm_tick(self, droll, dpitch, dt, factor: float = 1.0) -> dict:
@@ -2599,7 +2623,7 @@ class ArmWebManager:
         if not self._rcm_mode or self.arm is None or not self.enabled or self._compliant:
             out["reason"] = "当前不可用"
             return out
-        solver = self._cart_solver
+        solver = self._rcm_solver
         if solver is None or not self._rcm_pivot:
             out["reason"] = "逆解不可用（未记录固定点）"
             return out
@@ -2633,8 +2657,27 @@ class ArmWebManager:
                 return out
             q[mid] = self._cart_sign[mid] * (float(m) - self._cart_m0[mid])
         out["q"] = {int(k): round(float(v), 5) for k, v in q.items()}
+        lock_tcp = self.mode == "sim"
+        tracking_error = None
+        # Solve at the same commanded configuration the increment is applied
+        # to. The measured feedback below still gates excess tracking lag.
+        if lock_tcp:
+            motor = {mid: self.arm.get_target(mid) for mid in ARM_IDS}
+            if not all(value is not None and math.isfinite(value) for value in motor.values()):
+                out["reason"] = "关节目标缺失，本帧逆解跳过"
+                return out
+            if max(abs(motor[mid] - float(fb[mid]["position_rad"])) for mid in ARM_IDS) > CART_TARGET_LAG_MAX:
+                self._align_targets(fb, list(self.arm.limiter.ids), strict=False)
+                out["reason"] = "定点旋转跟踪滞后，本帧已停止并对齐实测"
+                return out
+            q_ref = {mid: self._cart_sign[mid] * (motor[mid] - self._cart_m0[mid]) for mid in ARM_IDS}
         try:
-            dq, info = solver.step_rcm(q, droll, dpitch, dt, self._rcm_pivot)
+            if lock_tcp:
+                tip, _ = solver.fk(q)
+                tracking_error = np.asarray(self._rcm_pivot) - tip
+                q = q_ref
+            dq, info = solver.step_rcm(q, droll, dpitch, dt, self._rcm_pivot, lock_tcp=lock_tcp,
+                                       tcp_tracking_error=tracking_error)
         except Exception as exc:  # noqa: BLE001
             out["reason"] = "RCM 逆解失败：{}: {}".format(type(exc).__name__, exc)
             return out
@@ -2659,6 +2702,22 @@ class ArmWebManager:
                              "下发。请换个方向试试，或先切回关节模式").format(
                                  float(sigma), CART_SIGMA_STOP)
             return out
+        if lock_tcp:
+            # If one joint needs to slow down, slow the whole correction down.
+            # Independent saturation would break the fixed-tip geometry.
+            scale = 1.
+            for mid in ARM_IDS:
+                delta = self._cart_sign[mid] * dq.get(mid, 0.)
+                if abs(delta) < 1e-12:
+                    continue
+                limit = self.arm.limiter.limit_of(mid)
+                headroom = (limit.pos_max - motor[mid]) if delta > 0 else (motor[mid] - limit.pos_min)
+                allowed = min(.50 * limit.max_vel * dt, headroom)
+                scale = min(scale, max(0., allowed) / abs(delta))
+            if scale < 1e-3:
+                out.update(ok=False, reason="定点旋转已到达关节窗口边界，请试另一方向")
+                return out
+            dq = {mid: delta * scale for mid, delta in dq.items()}
         # 目标超前释放：与 cart 同款（顶住东西时先对齐实测再继续）
         lag = 0.0
         for mid in ARM_IDS:
@@ -2673,11 +2732,8 @@ class ArmWebManager:
             mid = int(mid)
             if mid not in ARM_IDS or abs(float(delta)) < 1e-12:
                 continue
-            cur = self.arm.get_target(mid)
-            if cur is None:
-                continue
             # 与 `jog()` / `_cart_tick` 一致：目标 = 上一个目标 + sign×Δq（累积式）
-            self.arm.set_target(mid, cur + self._cart_sign[mid] * float(delta))
+            self._increment_target(mid, self._cart_sign[mid] * float(delta))
         out["sent"] = True
         return out
 
@@ -2886,11 +2942,8 @@ class ArmWebManager:
             mid = int(mid)
             if mid not in ARM_IDS or abs(float(delta)) < 1e-12:
                 continue
-            cur = self.arm.get_target(mid)
-            if cur is None:
-                continue
             # 与关节模式 `jog()` 一致：目标 = 上一个目标 + sign×Δq（仍经限幅器下发）
-            self.arm.set_target(mid, cur + self._cart_sign[mid] * float(delta))
+            self._increment_target(mid, self._cart_sign[mid] * float(delta))
         out["sent"] = True
         return out
 
@@ -3339,7 +3392,7 @@ class ArmWebManager:
                             kp=GRIP_KP, kd=GRIP_KD)
 
     def _urdf_solver(self):
-        """构造 URDF 逆解器（下降用）；不可用返回 None 并记一条原因"""
+        """Use the modeled gripper tip in simulation, or the existing hardware reference."""
         try:
             from arm_control.teleop_cartesian import CartesianSolver, blas_path_ok
         except Exception as exc:  # noqa: BLE001
@@ -3350,7 +3403,8 @@ class ArmWebManager:
         if not blas_path_ok():
             self._note_error("BLAS 不在 PATH，逆解会让进程硬崩，已跳过下降")
             return None
-        solver = CartesianSolver()
+        solver = (CartesianSolver(tool_frame=GRIPPER_TIP_FRAME, use_numpy=True)
+                  if self.mode == "sim" else CartesianSolver())
         if not solver.available:
             self._note_error("逆解不可用，跳过下降：{}".format(solver.load_error))
             return None
@@ -3422,7 +3476,6 @@ class ArmWebManager:
             # 仿真：没有相机，用 FK 投影出来的虚拟相机（只验证闭环逻辑）
             src = SyntheticScene(self.arm, model="auto",
                                  sign=mp.get("sign"), m0=mp.get("m0"))
-            solver = src.solver      # FK 路径才有；linear 兜底时下面再建一个
             src_desc = "仿真（无相机）"
         else:
             cm = self.cam(kind)
@@ -3492,6 +3545,10 @@ class ArmWebManager:
         if not self._require_enabled():
             await self.log("warn", "未使能，无法进入示教")
             return
+        if (self.gravity is None or not self.gravity.available
+                or (self.mode == "hardware" and self.gravity.mapping_is_placeholder)):
+            await self.log("warn", "示教需要可用的重力补偿；真机还需已辨识的重力映射，已拒绝开启。")
+            return
         # 运动权限：回放 / 抓取期间**拒绝**进示教。旧版这里不停回放 —— 回放线程
         # 仍逐帧 `set_target` 改目标，而示教线程逐帧把 kp 写 0 ⇒ 目标在跑、增益为 0，
         # 臂在重力下瘫软着「走」轨迹；点保存恢复 kp 的下一帧回放仍在发轨迹点，
@@ -3551,6 +3608,9 @@ class ArmWebManager:
             if save and self._teaching_state() in ("recording", "paused"):
                 await asyncio.to_thread(t.stop_record)
                 path = await asyncio.to_thread(t.save)
+        except Exception as exc:  # noqa: BLE001
+            await self.log("error", "保存示教轨迹失败：{}".format(exc))
+        try:
             await asyncio.to_thread(t.stop)
         except Exception as exc:  # noqa: BLE001
             await self.log("error", "退出示教异常：{}".format(exc))
@@ -4632,6 +4692,13 @@ async def websocket_endpoint(ws: WebSocket):
             except Exception as exc:  # noqa: BLE001
                 await manager.log("error", "处理 {} 失败：{}: {}".format(
                     msg.get("type"), type(exc).__name__, exc))
+            if (msg.get("type") in ("set_cart_mode", "set_rcm_mode")
+                    and type(msg.get("request_id")) is int):
+                # Reply only to the requesting browser; periodic state snapshots
+                # may still show the previous mode while a request is queued.
+                state = manager.snapshot()
+                await ws.send_json({"type": "teleop_mode_result", "request_id": msg["request_id"],
+                                    "cart_mode": state["cart_mode"], "rcm_mode": state["rcm_mode"]})
     except WebSocketDisconnect:
         pass
     except Exception as exc:  # noqa: BLE001

@@ -300,6 +300,7 @@ class CartesianSolver:
         max_joint_step: float = DEFAULT_MAX_JOINT_STEP,
         limit_margin: float = LIMIT_MARGIN,
         limit_weight: float = LIMIT_WEIGHT,
+        use_numpy: bool = False,
     ):
         self.urdf_path = urdf_path or DEFAULT_URDF
         self.tool_frame = tool_frame
@@ -316,7 +317,11 @@ class CartesianSolver:
         self.data = None
         self.frame_id = None
         self._load_error = ""
-        self._load()
+        self._kinematics = None
+        if use_numpy and NUMPY_AVAILABLE:
+            self._load_numpy()
+        else:
+            self._load()
 
     # ---- 装载 ----
     def _load(self):
@@ -346,9 +351,20 @@ class CartesianSolver:
         self.data = model.createData()
         self.frame_id = int(model.getFrameId(self.tool_frame))
 
+    def _load_numpy(self):
+        from arm_control.kinematics import DeepArmKinematics
+
+        try:
+            kin = DeepArmKinematics(self.urdf_path, target_frame_name=self.tool_frame, soft_limits={})
+            if sorted(self.joint_map.values()) != list(range(len(kin.joint_names))):
+                raise ValueError("URDF 自由度与映射关节数不符")
+            self._kinematics = kin
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._load_error = "加载 URDF 失败：{}".format(exc)
+
     @property
     def available(self) -> bool:
-        return self.model is not None and self.data is not None
+        return self._kinematics is not None or (self.model is not None and self.data is not None)
 
     @property
     def load_error(self) -> str:
@@ -356,6 +372,8 @@ class CartesianSolver:
 
     @property
     def nv(self) -> int:
+        if self._kinematics is not None:
+            return len(self._kinematics.joint_names)
         return self.model.nv if self.available else 0
 
     def info(self) -> str:
@@ -364,7 +382,7 @@ class CartesianSolver:
         return ("逆解就绪：URDF={} 工具系={}(id={}) nq={} 阻尼={} "
                 "σ_warn={} σ_freeze={} 单帧增量={}").format(
             os.path.basename(self.urdf_path), self.tool_frame, self.frame_id,
-            self.model.nq, self.damping, self.sigma_warn, self.sigma_freeze,
+            self.nv, self.damping, self.sigma_warn, self.sigma_freeze,
             self.max_joint_step)
 
     # ---- 基础换算 ----
@@ -401,9 +419,9 @@ class CartesianSolver:
                    key=lambda c: max(lo - c, c - hi, 0.0))
 
     def _qvec(self, q_by_id: dict):
-        q = np.zeros(self.model.nq)
+        q = np.zeros(self.nv)
         for mid, idx in self.joint_map.items():
-            if mid in q_by_id and 0 <= idx < self.model.nq:
+            if mid in q_by_id and 0 <= idx < self.nv:
                 q[idx] = self._wrap_to_span(float(q_by_id[mid]), self.soft.get(int(mid)))
         return q
 
@@ -442,6 +460,9 @@ class CartesianSolver:
     def fk(self, q_by_id: dict):
         """正解 → (位置(3,), 姿态(3,3))"""
         q = self._qvec(q_by_id)
+        if self._kinematics is not None:
+            mat = self._kinematics.forward_kinematics(np.degrees(q))
+            return mat[:3, 3], mat[:3, :3]
         pin.forwardKinematics(self.model, self.data, q)
         pin.updateFramePlacements(self.model, self.data)
         oMf = self.data.oMf[self.frame_id]
@@ -457,6 +478,8 @@ class CartesianSolver:
         这条路径。顺序也不能反：`getFrameJacobian` 依赖 `updateFramePlacements`。
         """
         q = self._qvec(q_by_id)
+        if self._kinematics is not None:
+            return self._kinematics.jacobian(np.degrees(q))
         pin.forwardKinematics(self.model, self.data, q)
         pin.updateFramePlacements(self.model, self.data)
         pin.computeJointJacobians(self.model, self.data, q)
@@ -640,7 +663,7 @@ class CartesianSolver:
         于是该关节在 DLS 解里被自然"让位"给其它关节。
         """
         q = self._qvec(q_by_id)
-        w = np.ones(self.model.nv)
+        w = np.ones(self.nv)
         for mid, idx in self.joint_map.items():
             span = self.soft.get(int(mid))
             if span is None:
@@ -704,6 +727,10 @@ class CartesianSolver:
         dR = rot_z(float(droll)) @ rot_x(float(dpitch))
         R_des = R_cur @ dR
         # 世界系角增量：R_des = ΔR_world · R_cur ⇒ ΔR_world = R_des · R_curᵀ
+        if self._kinematics is not None:
+            from arm_control.kinematics import _rotvec_from_matrix
+
+            return _rotvec_from_matrix(R_des @ R_cur.T) / float(dt)
         return np.asarray(pin.log3(R_des @ R_cur.T), dtype=float).ravel() / float(dt)
 
     # ---- 公共尾部：σ 门禁 → DLS → 钳制（step 与 step_rcm 共用） ----
@@ -842,7 +869,7 @@ class CartesianSolver:
         return self._qdict(dq), info
 
     def step_rcm(self, q_by_id: dict, droll: float, dpitch: float, dt: float,
-                 p_pivot, box: dict = None):
+                 p_pivot, box: dict = None, *, lock_tcp: bool = False, tcp_tracking_error=None):
         """
         **RCM 定点旋转**单帧逆解（Remote Center of Motion）：末端姿态绕某个
         固定点旋转，该点在空间中不动（不动 = 速度恒为 0）。
@@ -863,6 +890,8 @@ class CartesianSolver:
         * `p_pivot` 由参数传入（本方法**不存状态**）；`p_pivot = 进入时刻的
           tool_tcp 位置` 时 r=0，退化为纯绕该点的姿态旋转（固定点行=J_lin，
           要求 v_tcp≈0）。
+        * `lock_tcp=True` 专用于固定点就是工具尖端的情况：对尖端位置闭环修正，
+          并优先保持尖端位置，避免阻尼或线性近似的误差逐帧积累。
 
         其余与 `step()` **同规格**：DLS 阻尼、限位避让权重、单帧增量等比钳制、
         软限位硬钳制、按指令方向的 σ_cmd 门禁（`sigma_freeze`）——全部在公共
@@ -893,7 +922,7 @@ class CartesianSolver:
         J_lin = J6[:3, :]
         J_ang = J6[3:, :]
         r = p_cur - pivot
-        J_pivot = J_lin + skew(r) @ J_ang      # 固定点行：v_pivot = 0
+        J_pivot = J_lin if lock_tcp else J_lin + skew(r) @ J_ang
 
         # 姿态两行与 step() 同口径：工具局部 Z（roll）/ X（pitch）
         z_ax = np.asarray(R_cur[:, 2], dtype=float)
@@ -902,7 +931,7 @@ class CartesianSolver:
         xi_task = np.array([0.0, 0.0, 0.0,
                             float(z_ax @ w_ang), float(x_ax @ w_ang)])
 
-        J = np.zeros((5, self.model.nv))
+        J = np.zeros((5, self.nv))
         J[:3, :] = J_pivot
         J[3, :] = z_ax @ J_ang
         J[4, :] = x_ax @ J_ang
@@ -911,6 +940,21 @@ class CartesianSolver:
         info["sigma_min"] = float(sv[-1]) if sv.size else 0.0
         info["sigma_cmd"] = task_direction_response(J, xi_task, info["sigma_min"])
 
+        if lock_tcp:
+            correction = pivot - p_cur
+            if tcp_tracking_error is not None:
+                # Feed back actual tip drift as well as the reference's geometric error.
+                # Shed the dynamic correction as input slows to avoid a static
+                # bias when the last reference is held after releasing the stick.
+                blend = min(1., math.hypot(droll, dpitch) / (.25 * dt))
+                correction += .75 * blend * np.asarray(tcp_tracking_error, dtype=float)
+            norm = float(np.linalg.norm(correction))
+            if norm > .002:
+                correction *= .002 / norm
+            # Check the requested rotation against the unweighted Jacobian above;
+            # weight position only when solving, to avoid trading drift for angle.
+            J[:3] *= 5.0
+            xi_task[:3] = 5.0 * correction / dt
         dq = self._dls_dq(q_by_id, J, xi_task, dt, info)
         if dq is None:
             return {}, info

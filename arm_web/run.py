@@ -612,7 +612,8 @@ def selftest() -> int:
             _q0 = []
             for _mid in ARM_IDS:
                 _v = mgr.arm.get_target(_mid)
-                _q0.append(float(_v) if _v is not None else 0.0)
+                _lim = mgr.arm.limiter.limit_of(_mid)
+                _q0.append(min(_lim.pos_max, max(_lim.pos_min, float(_v) if _v is not None else 0.0)))
             _tp.write_text(json.dumps({
                 "version": 1, "created": "selftest", "notes": "selftest",
                 "unit": "rad", "frame": "motor",
@@ -1376,7 +1377,7 @@ def selftest() -> int:
         # ---- (c) 端到端：真仿真臂 + 真管理器（含互斥与急停） ----
         try:
             from arm_control.teleop_cartesian import CartesianSolver, blas_path_ok
-            _fk_ok = bool(blas_path_ok()) and CartesianSolver().available
+            _fk_ok = bool(blas_path_ok()) and CartesianSolver(use_numpy=True).available
         except Exception:  # noqa: BLE001
             _fk_ok = False
 
@@ -1426,8 +1427,8 @@ def selftest() -> int:
         check("真仿真臂端到端：对准完成（语音「抓杯子」路径）",
               "已对准" in _p3["voice"], _p3["voice"])
         if _fk_ok:
-            check("真仿真臂端到端：下降未到位禁止合爪并复位互斥标志",
-                  "DESCENT_NOT_REACHED" in _p3["voice"] and _p3["grip"] == 0.0
+            check("真仿真臂端到端：分段下降到位后才合爪并复位互斥标志",
+                  "已对准并抓取" in _p3["voice"] and _p3["grip"] > 1.
                   and _p3["busy_flag_cleared"]
                   and _p3["after"] != _p3["before"],
                   (_p3["voice"], _p3["grip"], _p3["busy_flag_cleared"]))
@@ -1875,7 +1876,7 @@ def selftest() -> int:
                                   and tgt2 == tgt3)
 
         # ④ σ 拒绝不崩：伪造 sigma_cmd 低于 CART_SIGMA_STOP → 整帧拒绝、目标不动
-        _slv = m._cart_solver
+        _slv = m._rcm_solver
         _orig_step_rcm = _slv.step_rcm
         tgt_before = {mid: m.arm.get_target(mid) for mid in ARM_IDS}
 

@@ -16,7 +16,8 @@ from shapely.affinity import rotate, translate
 from shapely.geometry import box
 
 from .protocol import ARM_MAX_TORQUE, ARM_SOFT_LIMITS
-from .kinematics import ARM_JOINT_NAMES, URDF_PATH, load_kinematics
+from .kinematics import ARM_JOINT_NAMES, load_kinematics, solve_dls
+from .mujoco_arm import load_urdf_mjcf
 
 TABLE_Z = 0.20
 TIP_RADIUS = 0.009
@@ -65,15 +66,7 @@ def _footprint(pose):
 
 
 def _model():
-    path = Path(URDF_PATH)
-    urdf = ET.parse(path).getroot()
-    ET.SubElement(ET.SubElement(urdf, "mujoco"), "compiler", strippath="false",
-                  discardvisual="false", fusestatic="false")
-    for mesh in urdf.iter("mesh"):
-        mesh.set("filename", str(path.parent / mesh.attrib["filename"]))
-    spec = mj.MjSpec.from_string(ET.tostring(urdf, encoding="unicode"))
-    spec.compile()
-    model = ET.fromstring(spec.to_xml())
+    model = load_urdf_mjcf()
     ET.SubElement(model, "option", timestep=str(DT), integrator="implicitfast", iterations="60")
     visual = ET.SubElement(model, "visual")
     ET.SubElement(visual, "global", offwidth="720", offheight="540")
@@ -193,17 +186,18 @@ class Scene:
                     max_tip_jacobian_error=errors[2])
 
     def _solve(self, target, seed):
-        q = np.asarray(seed, dtype=float).copy()
-        weight = np.array([1., 1., 1., .20, .20])
-        for _ in range(45):
+        def evaluate(q):
             p, z, jac = self._tip_kinematics(q)
             error = np.r_[target - p, -z[:2]]
-            if np.linalg.norm(error[:3]) < .00012 and z[2] > .99999:
-                return q
-            a = jac * weight[:, None]
-            dq = a.T @ np.linalg.solve(a @ a.T + 1e-5 * np.eye(5), error * weight)
-            q += dq * min(1., .14 / max(float(np.max(np.abs(dq))), 1e-9))
-            q = np.clip(q, self.limits[:, 0] + .01, self.limits[:, 1] - .01)
+            distance = float(np.linalg.norm(error[:3]))
+            return error, jac, (z[2] < 0, distance + .2 * (1 - z[2])), distance < .00012 and z[2] > .99999
+
+        q = solve_dls(seed, (self.limits[:, 0] + .01, self.limits[:, 1] - .01),
+                      evaluate, [1., 1., 1., .20, .20], damping=math.sqrt(1e-5),
+                      iterations=45, max_step=.14, preserve_direction=True)
+        error, _, _, reached = evaluate(q)
+        if reached:
+            return q
         raise MotionError(f"tip IK unreachable: {target.round(4)} (position error {np.linalg.norm(error[:3]):.4g} m)")
 
     def pose(self):

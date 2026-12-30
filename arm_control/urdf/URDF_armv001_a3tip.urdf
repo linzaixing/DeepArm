@@ -514,4 +514,12 @@
     <child
       link="tool_tcp" />
   </joint>
+  <!-- Midpoint of the two distal faces of the jaw mesh at its neutral opening.
+       Independent of the legacy tool_tcp and of the approximate jaw actuator. -->
+  <link name="gripper_tip" />
+  <joint name="gripper_tip_joint" type="fixed">
+    <origin xyz="-0.001 -0.190500 0.006786" rpy="-1.5708 0 0" />
+    <parent link="fifth_Link" />
+    <child link="gripper_tip" />
+  </joint>
 </robot>

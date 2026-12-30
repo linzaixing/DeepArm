@@ -31,7 +31,7 @@ DeepArm 的 LeRobot `Robot` 实现 —— **Route B（官方 HIL-SERL：笛卡�
 后端
 ----
 * `backend="ws"` —— 走 arm_web `/ws`（真机 / arm_web 仿真均可），串口唯一属主仍是 arm_web。
-* `backend="sim"` —— 同进程直驱 `arm_web.sim_arm.SimArm`，用于离线自测（无串口、无 FastAPI）。
+* `backend="sim"` —— 同进程运行 MuJoCo（无串口、无 FastAPI）。
 
 关于「IK 不准确」
 -----------------
@@ -215,22 +215,23 @@ class _WsBackend(_Backend):
 
 class _SimBackend(_Backend):
     """
-    同进程直驱 `SimArm`（离线自测）。**无相机**：若要图像须另起 arm_web 并用 HTTP 取帧。
+    同进程运行机械臂仿真。相机由 arm_web 的 HTTP 接口单独提供。
     """
 
-    def __init__(self, config: DeepArmConfig, limits, loop_hz: float = 100.0):
+    def __init__(self, config: DeepArmConfig, limits, units, loop_hz: float = 100.0):
         self.config = config
         self._limits = limits
         self._loop_hz = float(loop_hz)
+        self._units = units
         self.sim = None
         self.is_connected = False
 
     def connect(self, settle: float = 0.5, **kwargs):
-        from arm_control.sim_arm import SimArm
-        self.sim = SimArm(self._limits, loop_hz=self._loop_hz)
-        # 预置到行程中点：SimArm 从 q=0 起算，而 ID3/ID5 行程不含 0，
-        # 否则会被硬截断按到 pos_min 上造成「假死」（见 selftest_adapter 说明）。
-        for lim in self._limits:
+        from arm_control.mujoco_arm import create_sim_arm
+        mapping = {mid: (self._units.sign[mid], self._units.m0[mid]) for mid in self.config.arm_ids}
+        self.sim = create_sim_arm(self._limits, loop_hz=self._loop_hz, motor_mapping=mapping)
+        for mid in self.sim.ids:
+            lim = self.sim.limiter.limit_of(mid)
             self.sim.preset(lim.mid, 0.5 * (lim.pos_min + lim.pos_max))
         self._settle = float(settle)
         self.is_connected = True
@@ -349,7 +350,7 @@ class DeepArm(Robot):
         self._q_bounds = urdf_soft_limits_deg(self._units)
 
         if config.backend == "sim":
-            self._backend = _SimBackend(config, self._limits)
+            self._backend = _SimBackend(config, self._limits, self._units)
         elif config.backend == "ws":
             self._backend = _WsBackend(config)
         else:

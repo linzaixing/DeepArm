@@ -76,12 +76,14 @@
       lastFlush: 0,
       lastTs: 0,
       cartMode: false,      // 当前是否笛卡尔（逆运动学）模式（以服务端快照为准）
-      cartWant: false,      // □ 切换的目标态（乐观更新，被拒后随快照回滚）
+      cartEntering: false,
+      modeRequest: 0,
+      modeSequence: 0,
+      needsNeutral: false,
       lastCartTs: 0,        // 上一次笛卡尔下发时刻（算每帧 dt）
       bias: null,           // 摇杆轴静态偏置（启用时自动校准，ax() 里扣除）
       calib: null,          // 校准累积器 {n, sum[4]}；null=未在校准
       rcmMode: false,       // 当前是否定点旋转（RCM）模式（以服务端快照为准）
-      rcmWant: false,       // RCM 切换的目标态（乐观更新，被拒后随快照回滚）
       lastRcmTs: 0,         // 上一次 rcm_jog 下发时刻（算每帧 dt）
     },
   };
@@ -106,6 +108,11 @@
     };
     ws.onclose = () => {
       S.wsOpen = false;
+      S.gp.modeRequest = 0;
+      S.gp.cartEntering = false;
+      S.gp.needsNeutral = true;
+      S.gp.accum.clear();
+      updateGpMode();
       setWsBadge(false);
       alertLog("warn", "WebSocket 断开，2s 后自动重连…");
       scheduleReconnect();
@@ -191,6 +198,12 @@
       case "temp_alarm": onTempAlarm(msg); break;
       case "grasp_result": onGraspResult(msg); break;
       case "traj_list": renderTrajList(msg.files || []); break;
+      case "teleop_mode_result":
+        if (msg.request_id === S.gp.modeRequest) {
+          S.gp.modeRequest = 0;
+          setGpModes(msg);
+        }
+        break;
       case "camera": updateCamera(msg); break;
       case "ok": alertLog("info", (msg.action ? "[" + msg.action + "] " : "") + (msg.msg || "ok")); break;
       default: break;
@@ -232,27 +245,17 @@
   function onStateInner(st) {
     S.connected = !!st.connected;
     S.mode = st.mode || "sim";
+    if (S.enabled !== !!st.enabled) S.gp.needsNeutral = true;
     S.enabled = !!st.enabled;
     S.stopState = st.stop_state || "idle";
     S.compliant = !!st.compliant;
-    // 笛卡尔模式以服务端为准：□ 切换被后端拒绝（无映射/未使能/柔顺/逆解不可用）时自动回滚
-    if (typeof st.cart_mode === "boolean") {
-      S.gp.cartMode = st.cart_mode;
-      S.gp.cartWant = st.cart_mode;
-      updateGpMode();
-    }
-    // 定点旋转（RCM）同样以服务端为准：与笛卡尔互斥，进一个会被另一个自动顶掉
-    if (typeof st.rcm_mode === "boolean") {
-      S.gp.rcmMode = st.rcm_mode;
-      S.gp.rcmWant = st.rcm_mode;
-      updateGpMode();
-    }
+    S.gp.cartEntering = !!st.cart_entering;
+    setGpModes(st);
     S.teaching = st.teaching || "idle";
     // 运动权限持有者（服务端 `_motion_owner()` 派生，见 app.py「运动权限」块）。
     // 示教 / 回放 / 抓取 / 笛卡尔 / RCM / 柔顺 互斥；前端只用它提前置灰按钮，
     // 真正的裁决在服务端 `_take_motion` / `_require_no_owner`。
     S.motion = st.motion || "idle";
-    updateTeachGate();
 
     // 顶部徽标
     const cb = $("connBadge");
@@ -277,6 +280,7 @@
     renderGripper(st.gripper || null);
     S.replaying = !!st.replaying;
     renderRec(st.rec || null);
+    updateTeachGate();
     renderPlan(st.plan || null);
     updateErrors(st.errors || []);
     updateCamera(st.camera || null);
@@ -659,11 +663,6 @@
     return !!(el && el.checked);
   }
 
-  function teachState() {
-    const el = $("teachState");
-    return (el && el.textContent) ? el.textContent.trim() : "idle";
-  }
-
   //: 运动权限持有者的中文名（与服务端 `MOTION_NAMES` 一一对应）
   const MOTION_CN = {
     teach: "示教录制", replay: "回放/规划执行", grab: "视觉抓取",
@@ -691,7 +690,9 @@
     const busy = on && owner !== "idle" && owner !== "teach";
     for (const id of TEACH_REC_BTNS) {
       const el = $(id);
-      if (el) el.disabled = !on || busy;
+      if (!el) continue;
+      const canStop = id === "btnRecStop" && (S.teaching === "recording" || S.teaching === "paused");
+      el.disabled = !canStop && (!on || busy || !S.enabled);
     }
     const hint = $("teachHint");
     if (hint) {
@@ -703,12 +704,11 @@
 
   /** 录制类指令的统一出口：未启用就不下发（按钮虽已禁用，这里再挡一层） */
   function sendRecord(action, label) {
-    if (!teachEnabled()) {
+    if (action !== "stop" && !teachEnabled()) {
       alertLog("warn", TEACH_NOT_ENABLED_MSG);
       return false;
     }
-    send({ type: "record", action, label });
-    return true;
+    return send({ type: "record", action, label });
   }
 
   // ---- 错误列表（服务端 errors 数组：只补「本页没见过」的那些） ----
@@ -1586,13 +1586,39 @@
     // 三态：关节（默认）/ 笛卡尔 / 定点旋转（RCM）——互斥，以服务端快照为准
     const modeText = S.gp.rcmMode ? "定点旋转（RCM）"
       : (S.gp.cartMode ? "笛卡尔（逆运动学）" : "关节（正运动学）");
-    if (el) el.textContent = modeText;
+    const pending = S.gp.modeRequest || S.gp.cartEntering;
+    if (el) el.textContent = pending ? "切换中…" : modeText;
     // RCM 开关的文本与高亮态：开 = 蓝底高亮（与急停等按钮的 btn 类区分开）
     const btn = $("btnRcmToggle");
     if (btn) {
+      btn.disabled = !!pending;
       btn.textContent = "定点旋转（RCM）：" + (S.gp.rcmMode ? "开" : "关");
       btn.classList.toggle("rcm-on", S.gp.rcmMode);
     }
+  }
+
+  function setGpModes(state) {
+    const gp = S.gp;
+    const cart = !!state.cart_mode, rcm = !!state.rcm_mode;
+    if (gp.cartMode !== cart || gp.rcmMode !== rcm) {
+      gp.accum.clear();
+      gp.needsNeutral = true;
+      gp.lastCartTs = gp.lastRcmTs = 0;
+    }
+    gp.cartMode = cart;
+    gp.rcmMode = rcm;
+    updateGpMode();
+  }
+
+  function requestGpMode(type, on) {
+    const gp = S.gp;
+    if (gp.modeRequest || gp.cartEntering) return;
+    const request = ++gp.modeSequence;
+    if (!send({ type, on, request_id: request })) return;
+    gp.modeRequest = request;
+    gp.needsNeutral = true;
+    gp.accum.clear();
+    updateGpMode();
   }
 
   function gpFrame(ts) {
@@ -1692,15 +1718,9 @@
       send({ type: "home" });
       alertLog("info", "手柄: 回零位（起始位姿）");
     }
-    // □（button 2）切换「关节（正运动学）/ 笛卡尔（逆运动学）」——先乐观切换，
-    // 后端若因未使能/柔顺/无映射/逆解不可用拒绝，会以后续快照把它弹回去。
+    // □ requests a mode switch; the server confirms before joystick motion resumes.
     if (btn(2) && !S.gp.prevButtons[2]) {
-      const on = !S.gp.cartWant;
-      S.gp.cartWant = on;
-      S.gp.cartMode = on;
-      updateGpMode();
-      send({ type: "set_cart_mode", on });
-      alertLog("info", "手柄: 切换至 " + (on ? "笛卡尔（逆运动学）" : "关节（正运动学）") + " 模式");
+      requestGpMode("set_cart_mode", !S.gp.cartMode);
     }
     // Options（button 9）松开所有点动
     if (btn(9) && !S.gp.prevButtons[9]) {
@@ -1723,6 +1743,15 @@
       return clamp(v, -1, 1);
     };
     const dz = (v) => (Math.abs(v) < GP_DEADZONE ? 0 : v);
+    if (!S.enabled || S.gp.modeRequest || S.gp.cartEntering) {
+      S.gp.accum.clear();
+      return;
+    }
+    if (S.gp.needsNeutral) {
+      if ([0, 1, 2, 3].some(i => dz(ax(i))) || btn(4) || btn(5)) return;
+      S.gp.needsNeutral = false;
+      return;
+    }
     const speed = SPEED_LEVELS[S.gp.speedIdx].f;
     const maxVel = S.cfg.max_vel || 0.5;
     const maxStep = S.cfg.max_step || 0.02;
@@ -2000,9 +2029,9 @@
     // 否则录制会在后台继续跑、而所有能停它的按钮都变灰 → 用户被锁死。
     $("chkTeachEnabled").addEventListener("change", () => {
       const on = teachEnabled();
-      if (!on && teachState() === "recording") {
+      if (!on && (S.teaching === "recording" || S.teaching === "paused")) {
         send({ type: "record", action: "stop" });
-        alertLog("warn", "已取消「启用示教录制」：正在进行的录制已停止并保存");
+        alertLog("info", "已取消「启用示教录制」：正在停止并保存");
       }
       updateTeachGate();
     });
@@ -2046,10 +2075,7 @@
     // 定点旋转（RCM）开关：点击只发请求，回显以服务端快照 rcm_mode 为准
     // （进门门禁拒绝 / 与笛卡尔互斥被顶掉时，快照会把按钮弹回实际状态）。
     $("btnRcmToggle").addEventListener("click", () => {
-      const on = !S.gp.rcmWant;
-      S.gp.rcmWant = on;
-      send({ type: "set_rcm_mode", on });
-      alertLog("info", "手柄: 请求" + (on ? "进入" : "退出") + "定点旋转（RCM）模式");
+      requestGpMode("set_rcm_mode", !S.gp.rcmMode);
     });
     $("gpEnable").addEventListener("change", () => {
       S.gp.enabled = $("gpEnable").checked;

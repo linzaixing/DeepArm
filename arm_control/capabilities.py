@@ -11,7 +11,7 @@ import numpy as np
 from .kinematics import ARM_JOINT_NAMES, BASE_FRAME, TOOL_FRAME, URDF_PATH, DeepArmKinematics, KinematicsError
 from .protocol import ARM_MOTOR_LIMITS
 from .safety import JointLimit, SafetyLimiter, default_limits
-from .sim_arm import SimArm
+from .mujoco_arm import create_sim_arm
 
 ARM_IDS = tuple(range(1, 6))
 GRIPPER_ID = 6
@@ -48,7 +48,7 @@ class ArmCapabilities:
             return {"ok": False, "code": "DUPLICATE_JOINT"}
         rows = []
         samples = self.backend.joint_samples(ids)
-        now = time.monotonic()
+        now = getattr(self.backend, "feedback_clock", time.monotonic)()
         for mid in ids:
             feedback, stamp, target, issues = samples[mid]
             limit = self.backend.limiter.limit_of(mid)
@@ -137,7 +137,7 @@ def simulation_capabilities():
         lim.pos_min, lim.pos_max = kin.limits[name]
     lo, hi = ARM_MOTOR_LIMITS[GRIPPER_ID]
     limits.append(JointLimit(GRIPPER_ID, "gripper", lo, hi, relative_window=False, multi_turn=False))
-    backend = SimArm(limits)
+    backend = create_sim_arm(limits)
     try:
         backend.enable(settle=.05, verbose=False)
         caps = ArmCapabilities(backend, kin)

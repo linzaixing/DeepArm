@@ -51,6 +51,7 @@ __all__ = ["DeepArmKinematics", "KinematicsError", "IKResult", "CART_SOFT_MARGIN
 URDF_PATH = str(Path(__file__).resolve().parent / "urdf" / "URDF_armv001_a3tip.urdf")
 BASE_FRAME = "base_link"
 TOOL_FRAME = "tool_tcp"
+GRIPPER_TIP_FRAME = "gripper_tip"
 ARM_JOINT_NAMES = ("first_joint", "second_joint", "third_joint", "fourth_joint", "fifth_joint")
 
 
@@ -118,22 +119,59 @@ def _rotvec_from_matrix(R: np.ndarray) -> np.ndarray:
     """
     R = np.asarray(R, dtype=float)
     tr = float(np.clip((R[0, 0] + R[1, 1] + R[2, 2] - 1.0) * 0.5, -1.0, 1.0))
-    theta = math.acos(tr)
+    skew_axis = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+    n = float(np.linalg.norm(skew_axis))
+    theta = math.atan2(0.5 * n, tr)
     if theta < 1e-8:
-        return np.zeros(3)
+        return 0.5 * skew_axis
     if theta < math.pi - 1e-6:
-        axis = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
-        n = float(np.linalg.norm(axis))
-        if n < 1e-12:
-            return np.zeros(3)
-        return (theta / n) * axis
+        return (theta / n) * skew_axis
     # theta ≈ pi：R 对称，取 (R+I)/2 的最大特征向量为转轴
     A = 0.5 * (R + np.eye(3))
     w, V = np.linalg.eigh(A)
     axis = V[:, int(np.argmax(w))]
-    if axis[0] < 0 or (abs(axis[0]) < 1e-12 and axis[1] < 0):
+    # The symmetric part loses direction near pi; the skew still determines
+    # the shortest rotation's sign except at an exact half turn.
+    direction = float(axis @ skew_axis) if n > 1e-12 else axis[np.argmax(np.abs(axis))]
+    if direction < 0:
         axis = -axis
     return theta * axis
+
+
+def solve_dls(seed, bounds, evaluate, weights, *, damping, iterations, max_step, preserve_direction=False):
+    """Iterate a bounded DLS task; evaluate returns error, Jacobian, rank and stop flag.
+
+    The task owns acceptance and candidate priority. Check the seed and every
+    updated candidate (including the last) before returning the best one.
+    """
+    lo, hi = (np.asarray(limit) for limit in bounds)
+    q = np.clip(np.asarray(seed, dtype=float), lo, hi)
+    weights = np.asarray(weights, dtype=float)
+    best, best_rank = q.copy(), None
+    for index in range(iterations + 1):
+        error, jacobian, rank, done = evaluate(q)
+        if best_rank is None or rank < best_rank:
+            best, best_rank = q.copy(), rank
+        if done:
+            return q
+        if index == iterations:
+            break
+        a = weights[:, None] * jacobian
+        try:
+            dq = a.T @ np.linalg.solve(a @ a.T + damping ** 2 * np.eye(weights.size), weights * error)
+        except np.linalg.LinAlgError:
+            break
+        if not np.isfinite(dq).all():
+            break
+        if preserve_direction:
+            dq *= min(1., max_step / max(float(np.max(np.abs(dq))), 1e-9))
+        else:
+            dq = np.clip(dq, -max_step, max_step)
+        next_q = np.clip(q + dq, lo, hi)
+        if np.array_equal(next_q, q):
+            break
+        q = next_q
+    return best
 
 
 # --------------------------------------------------------------------------
@@ -420,9 +458,14 @@ class DeepArmKinematics:
         return T
 
     def jacobian(self, joint_pos_deg) -> np.ndarray:
-        """工具点在 **世界系** 的 6xNv 雅可比（列序 = `joint_names` 里的链关节）"""
+        """World-frame tool Jacobian ordered like joint_names; non-chain columns are zero."""
         T, frames = self._fk_chain(self._q_by_name(joint_pos_deg))
-        return self._jacobian_from(frames, T[:3, 3], len(self._revolute))
+        chain_jac = self._jacobian_from(frames, T[:3, 3], len(self._revolute))
+        jac = np.zeros((6, len(self.joint_names)))
+        for i, name in enumerate(self.joint_names):
+            if name in self._chain_index:
+                jac[:, i] = chain_jac[:, self._chain_index[name]]
+        return jac
 
     def link_transforms(self, joint_pos_deg) -> dict:
         """
@@ -444,7 +487,7 @@ class DeepArmKinematics:
         return out
 
     def inverse_kinematics(self, current_joint_pos, desired_ee_pose, position_weight=1.0,
-                           orientation_weight=.01, *, position_tolerance=None, require_orientation=False):
+                           orientation_weight=None, *, position_tolerance=None, require_orientation=False):
         """Return only a solution meeting the requested tolerances; otherwise raise.
 
         Position is mandatory. Orientation is a soft objective unless
@@ -462,7 +505,7 @@ class DeepArmKinematics:
         current_joint_pos,
         desired_ee_pose,
         position_weight: float = 1.0,
-        orientation_weight: float = 0.01,
+        orientation_weight: float | None = None,
         *, position_tolerance=None, require_orientation=False,
     ) -> IKResult:
         """
@@ -472,12 +515,13 @@ class DeepArmKinematics:
         `max(len(joint_names), len(current_joint_pos))` 的数组；模型关节填逆解结果，
         其余（如 `"gripper"`）**原样保留**。
 
-        误差权重 `[position_weight]*3 + [orientation_weight]*3`：官方默认
-        `orientation_weight=0.01` 是「软姿态」，5 自由度的臂上位置优先。
+        软姿态默认权重 0.01，严格姿态默认权重 0.5；可显式指定权重。
         """
         q_in = np.asarray(current_joint_pos, dtype=float)
         qmap = self._q_by_name(q_in)
         tolerance = self.pos_tol if position_tolerance is None else float(position_tolerance)
+        if orientation_weight is None:
+            orientation_weight = .5 if require_orientation else .01
         if (not math.isfinite(tolerance) or tolerance <= 0 or not math.isfinite(position_weight)
                 or position_weight <= 0 or not math.isfinite(orientation_weight) or orientation_weight < 0):
             raise KinematicsError("[IK_SETTINGS] 位置容差或任务权重无效")
@@ -495,35 +539,31 @@ class DeepArmKinematics:
                 or abs(np.linalg.det(R_des) - 1) > 1e-6):
             raise KinematicsError("[IK_TARGET] 目标旋转矩阵不是有效的刚体旋转")
 
-        w = np.array([position_weight] * 3 + [orientation_weight] * 3, dtype=float)
-        lam2 = self.damping ** 2
+        w = [position_weight] * 3 + [orientation_weight] * 3
         lo = np.array([self.limits[j.name][0] for j in self._revolute])
         hi = np.array([self.limits[j.name][1] for j in self._revolute])
-        q = np.clip(q, lo, hi)
 
-        for _ in range(self.max_iter):
+        def evaluate(q):
             qmap_it = {j.name: float(q[i]) for i, j in enumerate(self._revolute)}
             T, frames = self._fk_chain(qmap_it)
             e = np.empty(6)
             e[:3] = p_des - T[:3, 3]
             e[3:] = _rotvec_from_matrix(R_des @ T[:3, :3].T)
 
-            if (np.linalg.norm(e[:3]) < self.pos_tol
-                    and np.linalg.norm(e[3:]) < self.ori_tol):
-                break
-
+            pos = float(np.linalg.norm(e[:3]))
+            ori = float(np.linalg.norm(e[3:]))
+            pos_ok, ori_ok = pos <= tolerance, ori <= self.ori_tol
+            if require_orientation:
+                rank = (not (pos_ok and ori_ok), max(pos / tolerance, ori / self.ori_tol))
+            elif pos_ok and orientation_weight > 0:
+                rank = (False, ori, pos)
+            else:
+                rank = (not pos_ok, pos, ori)
             J = self._jacobian_from(frames, T[:3, 3], len(self._revolute))
-            Jw = w[:, None] * J
-            ew = w * e
-            A = Jw @ Jw.T + lam2 * np.eye(6)
-            try:
-                dq = Jw.T @ np.linalg.solve(A, ew)
-            except np.linalg.LinAlgError:
-                break
-            if not np.all(np.isfinite(dq)):
-                break
-            dq = np.clip(dq, -self.max_joint_step, self.max_joint_step)
-            q = np.clip(q + dq, lo, hi)
+            return e, J, rank, pos_ok and (ori_ok or orientation_weight == 0 and not require_orientation)
+
+        q = solve_dls(q, (lo, hi), evaluate, w, damping=self.damping,
+                      iterations=self.max_iter, max_step=self.max_joint_step)
 
         # ---- 组装输出：模型关节填解，其余沿用输入 ----
         n_out = max(len(self.joint_names), q_in.size)

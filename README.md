@@ -31,13 +31,16 @@ motors in any of the four supported run modes.
 
 单电机和整臂控制共用 [Robstride 电机通信层](docs/arm-capabilities-architecture.md#真机通信层)，同一个 AT 串口由一个控制入口占用。切换入口前先断开原连接。
 
-## 对外调用：关节与运动学
+无设备时可选「仿真」验收整臂操作。示教、柔顺、逆运动学、回放和急停的逐项结果与复现方法见 [整臂网页基础功能验收](docs/arm-web-sim-acceptance.md)。
 
-[DeepArm MCP](docs/deeparm-mcp.md) 提供关节状态、关节目标、正解和逆解，默认接独立的 CPU 关节仿真。应用可直接复用 `arm_control/capabilities.py`；见[仓库架构与复查记录](docs/arm-capabilities-architecture.md)。
+## 对外调用：关节、运动学与 Open-RUA 接入
+
+- **本地 MCP（stdio）**：[DeepArm MCP](docs/deeparm-mcp.md) 提供关节状态、关节目标、正解和逆解，默认接独立的 CPU MuJoCo 仿真。Open-RUA、整臂网页仿真及 LeRobot `sim` 入口也默认用 MuJoCo。显式设置 `DEEPARM_SIM_ENGINE=lightweight` 可用于轻量自检。
+- **Open-RUA（`uni-robot-agent`）原生接入**：`atomic` 提供 4 项原子工具，`direct` / `clean` 提供 Open-RUA 标准工具。接入运行在 CPU 仿真中，替换原 XR-Harness RAP 集成。见 [启动与离线验收](docs/arm-capabilities-architecture.md#open-rua-启动与回执)。
 
 ## PushT 仿真验收（只需 CPU）
 
-要看仓库中 **DeepArm 机械臂模型实际推动 T 块**，请见 [MuJoCo 三维接触仿真](docs/pusht-mujoco.md)。下文是独立的二维规划与 XR-Harness 通讯基线。
+要看仓库中 **DeepArm 机械臂模型实际推动 T 块**，请见 [MuJoCo 三维接触仿真](docs/pusht-mujoco.md)。下文是独立的二维规划基线。
 
 在 DeepArm 仓库根目录运行。这个演示使用官方 `gym-pusht` 的平面接触仿真，不需要机械臂、相机、GPU 或模型服务。
 
@@ -70,7 +73,7 @@ pusht_live report
 
 打开图中的橙色 T 块与绿色目标轮廓，沿边上箭头从 A 到 B 选择接触位置（`fraction` 从 0 到 1）。`angle` 为屏幕上相对内法线顺时针的角度，`distance` 为仿真桌面的推程。上例只演示第一推。试推不改变正式场景；正式执行后须按新画面上的 `revision` 提交下一推。`report` 区分试推与正式执行次数，并保存简短的选择依据（`--note`）。
 
-上面的命令走 DeepArm 本地入口。要通过**官方 XR-Harness**注册仿真设备、读图和下发动作，请见 [PushT 接入 XR-Harness](docs/pusht-xr-harness.md)。该路径已用官方 Cerebellum `/mcp` 完成 5 次旋转场景短推，实际覆盖率达到 99.1358%。
+原 XR-Harness RAP 适配已移除，机械臂能力现已接入 Open-RUA（见上文「对外调用」）。
 
 ## Installing
 

@@ -75,6 +75,8 @@ LAM = 0.05
 
 #: 单关节累计行程上限（rad）—— 探针与迭代**都**计入
 MAX_TRAVEL = 0.3
+DESCENT_STEP_M = .004
+DESCENT_MAX_STEPS = 32
 #: 全流程超时（s）
 TOTAL_TIMEOUT = 20.0
 #: 目标连续丢失多少帧后中止
@@ -178,8 +180,8 @@ class SyntheticScene(PixelSource):
       沿工具 Z 前移 `CAM_DIST`）→ 把固定在世界里的物点投影成像素。
       构造时用数值微分检查像素雅可比是否**秩满 2 且幅值可用**。
     * `"linear"`：内置线性模型（ID1 → +x、ID2 → +y，各 `LINEAR_PX_PER_RAD`），
-      其余关节不动。FK 不可用时保底（未装 pinocchio / URDF 缺失 / BLAS 不在
-      PATH / 映射不可解 / 雅可比退化），保证离线环境也能验证闭环逻辑。
+       其余关节不动。FK 不可用时保底（URDF 缺失 / BLAS 不在
+       PATH / 映射不可解 / 雅可比退化），保证离线环境也能验证闭环逻辑。
     * `"auto"`：先试 `"fk"`，失败退回 `"linear"`，原因写在 `note` 里并进伺服日志。
 
     ⚠️ 物点固定在**世界里**，相机随机械臂动 —— 所以读帧纯粹是
@@ -252,7 +254,7 @@ class SyntheticScene(PixelSource):
         # 连异常都抛不出来 —— 只能在动手之前看 PATH 判断。
         if not blas_path_ok():
             return "BLAS 不在 PATH"
-        solver = CartesianSolver()
+        solver = CartesianSolver(use_numpy=True)
         if not solver.available:
             return solver.load_error or "逆解不可用"
         q0 = self._read_q()
@@ -548,23 +550,7 @@ class GraspRunner:
         return probes, ""
 
     # ------------------------------------------------------------ 下降
-    async def _descend(self, step_m, travel, t0, timeout):
-        """
-        沿世界 −Z 小幅下降（`CartesianSolver.step` 解增量）。
-
-        ⚠️ 为什么用逆解而不是「各关节一起减一点」：关节空间齐减不保证末端
-           真的往下走（可能斜着撞过去）。这里解的是**笛卡尔方向**，并用 FK
-           复测确认末端的 z 确实下降 —— 没下降就中止（宁可不动，不可乱动）。
-        """
-        solver = self.solver
-        if solver is None or not getattr(solver, "available", False):
-            return 0.0, "逆解不可用，跳过下降"
-        why = self._stop_reason()
-        if why:
-            return 0.0, why
-        if time.perf_counter() - t0 > float(timeout):
-            return 0.0, "下降前已超过总超时"
-
+    def _descent_state(self):
         fresh = getattr(self.arm, "fresh_positions", None)
         fb = self.arm.get_feedback() or {}
         measured = (fresh(self.ids) if fresh else
@@ -572,66 +558,98 @@ class GraspRunner:
         q = {}
         for mid in self.ids:
             m = measured.get(mid)
-            if m is None:
-                return 0.0, "ID{} 无反馈，无法下降".format(mid)
+            if m is None or not math.isfinite(m):
+                raise ValueError("ID{} 无有效反馈，不能验证下降".format(mid))
             q[mid] = self.sign[mid] * (float(m) - self.m0[mid])
-        try:
-            p0, _ = solver.fk(q)
-            dq, info = solver.step(q, [0.0, 0.0, -float(step_m)], 0.0, 0.0, dt=1.0)
-        except Exception as exc:  # noqa: BLE001
-            return 0.0, "逆解异常：{}: {}".format(type(exc).__name__, exc)
-        if not info.get("ok"):
-            return 0.0, "下降逆解未出解：{}".format(info.get("reason") or "未知原因")
-        if info.get("clamped_pos"):
-            return 0.0, "下降目标超出工作空间盒，已中止"
+        pos, _ = self.solver.fk(q)
+        pos = np.asarray(pos, dtype=float)
+        if pos.shape != (3,) or not np.all(np.isfinite(pos)):
+            raise ValueError("下降末端位置反馈无效")
+        return measured, q, pos
 
-        dm = {int(mid): self.sign[int(mid)] * float(d)
-              for mid, d in dq.items() if abs(float(d)) > 1e-9}
-        if not dm or max(abs(v) for v in dm.values()) < 1e-6:
-            return 0.0, "解出的下降增量≈0（可能已被软限位钳制），已中止"
-        try:
-            estimated, _ = solver.fk({m: q[m] + dq.get(m, 0.0) for m in q})
-            checked_descent(p0, estimated, step_m)
-        except (ValueError, RuntimeError) as exc:
-            return 0.0, str(exc)
-        for mid, d in sorted(dm.items()):
-            if travel.get(mid, 0.0) + abs(d) > MAX_TRAVEL:
-                return 0.0, "ID{} 累计行程将超过 {:.2f} rad，已中止".format(
-                    mid, MAX_TRAVEL)
-            cur = self.arm.get_target(mid)
-            if cur is None:
-                return 0.0, "ID{} 无目标基准，无法下降".format(mid)
-            lim = self.arm.limiter.limit_of(mid)
-            nt = float(cur) + d
-            if nt < float(lim.pos_min) - 1e-9 or nt > float(lim.pos_max) + 1e-9:
-                return 0.0, "ID{} 下降目标越过软限位，已中止".format(mid)
+    async def _descend(self, distance_m, travel, t0, timeout):
+        """Reach the measured height with bounded, checked Cartesian steps."""
+        solver = self.solver
+        if solver is None or not getattr(solver, "available", False):
+            return 0.0, "逆解不可用，跳过下降"
+        if not math.isfinite(distance_m) or not 0 < distance_m <= DESCENT_STEP_M * DESCENT_MAX_STEPS:
+            return 0.0, "下降距离超出本次动作预算"
+        deadline = t0 + float(timeout)
+        lateral_limit = max(.001, .10 * distance_m)
+        overshoot_limit = max(.0007, .10 * distance_m)
+        descended = 0.0
 
-        for mid, d in sorted(dm.items()):
-            cur = float(self.arm.get_target(mid))
-            await self.set_joint(mid, cur + d)
-            travel[mid] = travel.get(mid, 0.0) + abs(d)
-        await asyncio.sleep(max(self.settle, 0.4))
-        why = self._stop_reason()
+        def stop_reason():
+            return self._stop_reason() or ("下降超过总超时" if time.perf_counter() >= deadline else "")
+
+        why = stop_reason()
         if why:
-            return 0.0, why
+            return descended, why
 
-        fb2 = self.arm.get_feedback() or {}
-        measured = (fresh(self.ids) if fresh else
-                    {m: (fb2.get(m) or {}).get("position_rad") for m in self.ids})
-        q2 = {}
-        for mid in self.ids:
-            m = measured.get(mid)
-            if m is None:
-                return 0.0, "下降后 ID{} 无反馈".format(mid)
-            q2[mid] = self.sign[mid] * (float(m) - self.m0[mid])
         try:
-            p1, _ = solver.fk(q2)
-        except Exception as exc:  # noqa: BLE001
-            return 0.0, "下降后 FK 复测失败：{}".format(exc)
-        try:
-            return checked_descent(p0, p1, step_m), ""
-        except ValueError as exc:
-            return 0.0, str(exc)
+            measured, q, pos = self._descent_state()
+            origin = pos.copy()
+            for _ in range(DESCENT_MAX_STEPS):
+                why = stop_reason()
+                if why:
+                    return descended, why
+                remaining = distance_m - descended
+                if remaining <= min(.0007, .10 * distance_m):
+                    return checked_descent(origin, pos, distance_m), ""
+                dp = np.r_[origin[:2] - pos[:2], -min(DESCENT_STEP_M, remaining)]
+                dq, info = solver.step(q, dp, 0.0, 0.0, dt=1.0)
+                if not info.get("ok") or not dq:
+                    return descended, "下降逆解未出解：{}".format(info.get("reason") or "无有效增量")
+                if info.get("clamped_pos"):
+                    return descended, "下降目标超出工作空间盒，已中止"
+                estimated, _ = solver.fk({mid: q[mid] + dq.get(mid, 0.) for mid in self.ids})
+                predicted = float(pos[2] - estimated[2])
+                if not np.all(np.isfinite(estimated)) or predicted < min(.0001, .2 * remaining):
+                    return descended, "[DESCENT_NOT_REACHED] 预检未得到足够的向下位移"
+                if (np.linalg.norm(estimated[:2] - origin[:2]) > lateral_limit
+                        or origin[2] - estimated[2] > distance_m + overshoot_limit):
+                    return descended, "下降预检超出垂直路径容差，已中止"
+
+                targets = {}
+                for mid in self.ids:
+                    old = self.arm.get_target(mid)
+                    if old is None or not math.isfinite(old) or abs(old - measured[mid]) > .02:
+                        return descended, "ID{} 下降前目标与实测未对齐".format(mid)
+                    target = measured[mid] + self.sign[mid] * dq.get(mid, 0.)
+                    lim = self.arm.limiter.limit_of(mid)
+                    moved = max(abs(target - old), abs(target - measured[mid]))
+                    if travel[mid] + moved > MAX_TRAVEL:
+                        return descended, "ID{} 下降累计行程超过限制".format(mid)
+                    if not lim.pos_min <= target <= lim.pos_max:
+                        return descended, "ID{} 下降目标越过软限位".format(mid)
+                    targets[mid] = (target, moved)
+                for mid, (target, moved) in targets.items():
+                    why = stop_reason()
+                    if why:
+                        return descended, why
+                    await self.set_joint(mid, target)
+                    travel[mid] += moved
+
+                settle_until = min(deadline, time.perf_counter() + max(self.settle, .4))
+                while time.perf_counter() < settle_until:
+                    why = stop_reason()
+                    if why:
+                        return descended, why
+                    await asyncio.sleep(min(.025, max(0., settle_until - time.perf_counter())))
+                why = stop_reason()
+                if why:
+                    return descended, why
+                measured, q, new_pos = self._descent_state()
+                descended = max(0., float(origin[2] - new_pos[2]))
+                if (np.linalg.norm(new_pos[:2] - origin[:2]) > lateral_limit
+                        or descended > distance_m + overshoot_limit):
+                    return descended, "实测超出垂直下降路径，禁止合爪"
+                if pos[2] - new_pos[2] < .25 * predicted:
+                    return descended, "[DESCENT_NOT_REACHED] 实测未取得本段下降进展，禁止合爪"
+                pos = new_pos
+            return descended, "[DESCENT_NOT_REACHED] 已用完下降分段预算，禁止合爪"
+        except (ValueError, RuntimeError) as exc:
+            return descended, str(exc)
 
     # ------------------------------------------------------------ 主流程
     async def run(self, hsv_range, min_area=DEFAULT_MIN_AREA,
@@ -822,15 +840,16 @@ class GraspRunner:
         descended = 0.0
         if float(descend_m) > 0:
             descended, why = await self._descend(float(descend_m), travel, t0, timeout)
+            base["travel"] = _out()
             if why:
                 return self._result(ok=False, reason="已对准但下降中止：{}".format(why),
-                                    descended_m=0.0, ms=_ms(), **base)
+                                    descended_m=round(descended, 4), ms=_ms(), **base)
             await self._say("已下降 {:.4f} m".format(descended))
 
         # ---- 合爪 ----
         closed = False
         if close:
-            why = self._stop_reason()
+            why = self._stop_reason() or ("已超过总超时" if time.perf_counter() >= t0 + timeout else "")
             if why:
                 return self._result(reason="已对准但合爪前被中止：{}".format(why),
                                     descended_m=round(descended, 4), ms=_ms(), **base)

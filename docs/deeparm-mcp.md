@@ -1,16 +1,16 @@
 # DeepArm 通用关节与运动学 MCP
 
-DeepArm 的 MCP 通过本地标准输入输出提供四项原子能力。当前命令入口只运行独立的 CPU 关节仿真；PushT、视觉抓取、任务规划和整条路径验证属于应用层。
+DeepArm 的 MCP 通过本地标准输入输出提供四项原子能力，默认运行独立的 CPU MuJoCo 关节仿真；PushT、视觉抓取、任务规划和整条路径验证属于应用层。可显式设置 `DEEPARM_SIM_ENGINE=lightweight` 使用轻量测试后端。
 
 ## 客户端启动
 
 在 DeepArm 仓库根目录配置客户端启动以下命令。标准输入输出由 MCP 客户端管理。
 
 ```bash
-uv run --python 3.12 --no-project --with 'mcp==1.30.0' --with numpy python -m arm_control.mcp
+uv run --python 3.12 --no-project --with 'mcp==1.30.0' --with 'mujoco>=3.3.7,<3.4' python -m arm_control.mcp
 ```
 
-`python -m deeparm_mcp` 保留为兼容启动名，但旧 `arm_status`、`arm_plan_preview`、`pusht_step` 与 `--scenario` 不再属于通用 MCP。二维 PushT 可用 `arm_control.pusht_sim`、`arm_control.pusht_live`，以及[官方 XR-Harness 连接方式](pusht-xr-harness.md)。
+`python -m deeparm_mcp` 保留为兼容启动名，但旧 `arm_status`、`arm_plan_preview`、`pusht_step` 与 `--scenario` 不再属于通用 MCP。二维 PushT 可用独立脚本 `arm_control.pusht_sim` 与 `arm_control.pusht_live`；若要在 **Open-RUA (`uni-robot-agent`)** 中原生调用这四项工具，可启动 `python -m arm_control.open_rua` 并以 `--integration deeparm --tool-profile atomic` 接入。
 
 ## 接口
 
@@ -26,7 +26,7 @@ uv run --python 3.12 --no-project --with 'mcp==1.30.0' --with numpy python -m ar
 ## 验证
 
 ```bash
-uv run --python 3.12 --no-project --with 'mcp==1.30.0' --with numpy python -m unittest discover -s tests -p test_deeparm_mcp.py -v
+uv run --python 3.12 --no-project --with 'mcp==1.30.0' --with 'mujoco>=3.3.7,<3.4' python -m unittest discover -s tests -p test_deeparm_mcp.py -v
 ```
 
 官方客户端测试走真实 stdio：发现四项工具、批量目标拒绝、正解、逆解、下发、读回和不可达拒绝。[仓库结构与复查记录](arm-capabilities-architecture.md)

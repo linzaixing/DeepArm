@@ -69,16 +69,21 @@ class SimArm:
       * 不会有真实故障位 / 过温 / 欠压。
     """
 
-    def __init__(self, limits, loop_hz: float = 100.0):
+    engine = "lightweight"
+
+    def __init__(self, limits, loop_hz: float = 100.0, *, stepped: bool = False):
         """
         Args:
             limits: `JointLimit` 列表（与真机用同一套构造方式）
             loop_hz: 控制循环频率
+            stepped: 只在调用 advance() 时推进，不开启后台线程
         """
         self.limiter = SafetyLimiter(limits)
         self.ids = self.limiter.ids
         self.loop_hz = float(loop_hz)
         self.is_simulator = True
+        self._stepped = stepped
+        self._simulation_time = 0.0
 
         self._lock = threading.Lock()
         self._targets = {}
@@ -134,7 +139,7 @@ class SimArm:
         with self._lock:
             if not self._enabled or not self._running:
                 return "NOT_ENABLED", None
-            now = time.monotonic()
+            now = self.feedback_clock()
             for mid, value in targets.items():
                 limit = self.limiter.limit_of(mid)
                 if not limit.pos_min <= value <= limit.pos_max:
@@ -161,6 +166,10 @@ class SimArm:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    def feedback_clock(self) -> float:
+        """Return the clock used for sample freshness, frozen between explicit steps."""
+        return self._simulation_time if self._stepped else time.monotonic()
 
     @property
     def loop_count(self) -> int:
@@ -241,7 +250,7 @@ class SimArm:
 
         self._enabled = True
         self.start_loop()
-        if settle > 0:
+        if settle > 0 and not self._stepped:
             time.sleep(settle)
         if verbose:
             print("[仿真] 已使能 kp={} kd={} @ {}Hz".format(kp, kd, self.loop_hz))
@@ -276,9 +285,26 @@ class SimArm:
             return
         self._running = True
         self._last_heartbeat = time.time()
+        if self._stepped:
+            self._step(0.0)  # Publish the initial measured state without advancing time.
+            return
         self._thread = threading.Thread(
             target=self._loop, name="sim-arm-loop", daemon=True)
         self._thread.start()
+
+    def advance(self, ticks: int, *, after_tick=None) -> None:
+        """Run fixed control ticks; the stepped backend's owner serializes calls."""
+        if not self._stepped or not self._running or not self._enabled:
+            raise RuntimeError("Explicit advance requires an active stepped simulation")
+        if type(ticks) is not int or ticks < 1:
+            raise ValueError("ticks must be a positive integer")
+        period = 1.0 / self.loop_hz
+        for _ in range(ticks):
+            self._simulation_time += period
+            self._step(period)
+            self._loop_count += 1
+            if after_tick is not None:
+                after_tick()
 
     def stop_loop(self, timeout: float = 2.0):
         if not self._running:
@@ -310,9 +336,12 @@ class SimArm:
             else:
                 next_t = time.perf_counter()
 
+    def _position_references(self, targets, dt):
+        return {mid: (goal, 0.) for mid, goal in targets.items()}
+
     def _step(self, dt: float):
         with self._lock:
-            targets = dict(self._targets)
+            references = self._position_references(dict(self._targets), dt)
             gains = dict(self._gains)
             fb_snapshot = dict(self._feedback)
 
@@ -332,10 +361,11 @@ class SimArm:
                         "前馈力矩计算失败（整臂）：{}: {}".format(type(exc).__name__, exc))
                     ff_all = {}
 
+        commands = {}
         for mid in self.ids:
-            target = targets.get(mid)
-            if target is None:
+            if mid not in references:
                 continue
+            target, velocity = references[mid]
             kp, kd = gains.get(mid, (0.0, 0.0))
 
             tq_ff = 0.0
@@ -352,20 +382,26 @@ class SimArm:
                         tq_ff = 0.0
 
             try:
-                cmd = self.limiter.clamp_command(mid, target, 0.0, tq_ff, kp, kd, dt=dt)
+                cmd = self.limiter.clamp_command(mid, target, velocity, tq_ff, kp, kd, dt=dt)
             except SafetyViolation as exc:
                 self._record_error(str(exc))
                 continue
 
-            self._integrate(mid, cmd, dt)
-            self.limiter.commit(mid, cmd["pos"])
+            commands[mid] = cmd
 
-            fb = self._make_feedback(mid)
-            with self._lock:
+        with self._lock:
+            self._integrate_batch(commands, dt)
+            for mid, cmd in commands.items():
+                self.limiter.commit(mid, cmd["pos"])
+                fb = self._make_feedback(mid)
                 self._feedback[mid] = fb
-                self._feedback_times[mid] = (time.time(), time.monotonic())
+                self._feedback_times[mid] = (time.time(), self.feedback_clock())
                 self._issues[mid] = self.limiter.check_feedback(
                     mid, fb, expect_enabled=True)
+
+    def _integrate_batch(self, commands, dt):
+        for mid, cmd in commands.items():
+            self._integrate(mid, cmd, dt)
 
     def _integrate(self, mid, cmd, dt: float):
         """二阶模型数值积分（子步长固定，避免显式积分发散）"""
@@ -428,5 +464,6 @@ class SimArm:
         """把仿真关节直接置于给定角度（不经过限幅器，仅离线用）"""
         mid = int(mid)
         self.limiter.limit_of(mid)
-        self._q[mid] = float(pos)
-        self._qd[mid] = float(vel)
+        with self._lock:
+            self._q[mid] = float(pos)
+            self._qd[mid] = float(vel)

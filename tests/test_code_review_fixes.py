@@ -97,15 +97,6 @@ class CodeReviewFixesTests(unittest.IsolatedAsyncioTestCase):
             after = json.loads(session.read_text())
             self.assertEqual(after, before)
 
-    def test_pusht_rap_describe_env_reports_current_task_and_switch_mode(self):
-        from arm_control.pusht_rap import PushTAdapter
-
-        adapter = PushTAdapter("rotation")
-        self.addCleanup(adapter.close)
-        env = adapter.describe_env()
-        self.assertEqual(env["current_task"], "rotation")
-        self.assertEqual(env["task_switch"], "reset")
-
     def test_arm_web_list_traj_marks_untagged_legacy_files_unreplayable(self):
         mgr = ArmWebManager()
         items = {row["name"]: row for row in mgr.list_traj()}

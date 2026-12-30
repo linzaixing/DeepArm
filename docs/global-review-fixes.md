@@ -38,4 +38,4 @@
 
 本轮用模拟相机、模型、总线和浏览器测试，未连接真机；未修改旧轨迹、PushT 日志并发、RAP 场景元数据或真机 MCP 的开放范围。
 
-后续通用 MCP 重构，见[原子能力架构与复查](arm-capabilities-architecture.md)。上文提到的 PushT 专用 MCP 工具仅为历史记录。
+后续通用 MCP 重构与 Open-RUA 替换 XR-Harness 的架构，见[原子能力架构与复查](arm-capabilities-architecture.md)。上文提到的 PushT 专用 MCP 工具与 XR-Harness RAP 均为历史记录。
