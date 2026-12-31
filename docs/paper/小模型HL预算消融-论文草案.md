@@ -57,7 +57,7 @@ Heuristic Learning（HL）/ 进化式代码搜索已证明：用 LLM 迭代修�
 
 ### 2.1 三层嵌套结构
 
-```
+```text
 外层（LLM）：读训练集反馈 → 改写策略代码结构            每轮 ~150s，75min 约 17 轮
   └─ 内层（进化）：调 23 个参数，20 个体 × 2 代，只留高分   每轮 ~400s，约 688 次 rollout
        └─ 最内层（rollout）：一次完整物理仿真            起始位姿 → 最多 15 次推 → 量覆盖率
@@ -202,7 +202,7 @@ C0 的 84.5% 用了 45,000 次 rollout，C3 的 83.3% 只用了约 11,000 次。
 
 | 项目 | 位置 / 命令 |
 |---|---|
-| 实验根目录 | `F:\vibe_coding\hl_pusht_exp` |
+| 实验根目录 | 仓库内 [`experiments/hl_pusht_exp/`](../../experiments/hl_pusht_exp/)（含全部源码与结果 JSON） |
 | 2D 全量 | `uv run --offline -q --python 3.12 --no-project --with 'gym-pusht==0.1.8' python -u orchestrator.py --mode full --sessions 4 --iters 60 --workers 5` |
 | 三维迁移 | `uv run --offline -q --python 3.12 --no-project --with 'mujoco==3.3.7' --with 'shapely' --with 'opencv-python' python -u transfer_3d_batch.py` |
 | 汇总分析 | `python analyze_results.py && python build_report.py` |
