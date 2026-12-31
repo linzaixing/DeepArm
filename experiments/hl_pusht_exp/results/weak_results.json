@@ -1,0 +1,350 @@
+[
+  {
+    "condition": "C0w",
+    "session_seed": 0,
+    "test": {
+      "n": 200,
+      "fitness": 0.16243,
+      "mean_cov": 0.42485,
+      "success_95": 0.005,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 28.35,
+      "mean_angle_err_deg": 47.83,
+      "status_totals": {
+        "ok": 2693,
+        "unreachable": 275,
+        "out_of_bounds": 0,
+        "approach_contact": 32,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "shift_goal": {
+      "n": 100,
+      "fitness": 0.14772,
+      "mean_cov": 0.38939,
+      "success_95": 0.01,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 32.39,
+      "mean_angle_err_deg": 54.76,
+      "status_totals": {
+        "ok": 1288,
+        "unreachable": 189,
+        "out_of_bounds": 0,
+        "approach_contact": 23,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "best_val_metrics": {
+      "n": 32,
+      "fitness": 0.18448,
+      "mean_cov": 0.47663,
+      "success_95": 0.0,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 28.04,
+      "mean_angle_err_deg": 47.67,
+      "status_totals": {
+        "ok": 405,
+        "unreachable": 75,
+        "out_of_bounds": 0,
+        "approach_contact": 0,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "train_episodes": 24000
+  },
+  {
+    "condition": "C3w",
+    "session_seed": 33,
+    "test": {
+      "n": 200,
+      "fitness": 0.11199,
+      "mean_cov": 0.31276,
+      "success_95": 0.005,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 24.62,
+      "mean_angle_err_deg": 78.42,
+      "status_totals": {
+        "ok": 2662,
+        "unreachable": 296,
+        "out_of_bounds": 0,
+        "approach_contact": 42,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "shift_goal": {
+      "n": 100,
+      "fitness": 0.11052,
+      "mean_cov": 0.31227,
+      "success_95": 0.0,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 25.82,
+      "mean_angle_err_deg": 86.42,
+      "status_totals": {
+        "ok": 1288,
+        "unreachable": 179,
+        "out_of_bounds": 6,
+        "approach_contact": 27,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "best_val_metrics": {
+      "n": 32,
+      "fitness": 0.13307,
+      "mean_cov": 0.36237,
+      "success_95": 0.0,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 23.98,
+      "mean_angle_err_deg": 71.34,
+      "status_totals": {
+        "ok": 405,
+        "unreachable": 75,
+        "out_of_bounds": 0,
+        "approach_contact": 0,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "train_episodes": 9872,
+    "iterations": 15,
+    "tokens": 100306
+  },
+  {
+    "condition": "C3w",
+    "session_seed": 36,
+    "test": {
+      "n": 200,
+      "fitness": 0.16026,
+      "mean_cov": 0.4228,
+      "success_95": 0.0,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 32.59,
+      "mean_angle_err_deg": 42.5,
+      "status_totals": {
+        "ok": 2648,
+        "unreachable": 217,
+        "out_of_bounds": 86,
+        "approach_contact": 49,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "shift_goal": {
+      "n": 100,
+      "fitness": 0.14794,
+      "mean_cov": 0.39543,
+      "success_95": 0.0,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 34.77,
+      "mean_angle_err_deg": 51.83,
+      "status_totals": {
+        "ok": 1273,
+        "unreachable": 159,
+        "out_of_bounds": 58,
+        "approach_contact": 10,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "best_val_metrics": {
+      "n": 32,
+      "fitness": 0.16259,
+      "mean_cov": 0.42799,
+      "success_95": 0.0,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 29.35,
+      "mean_angle_err_deg": 47.83,
+      "status_totals": {
+        "ok": 403,
+        "unreachable": 75,
+        "out_of_bounds": 2,
+        "approach_contact": 0,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "train_episodes": 10528,
+    "iterations": 16,
+    "tokens": 106091
+  },
+  {
+    "condition": "C3w",
+    "session_seed": 35,
+    "test": {
+      "n": 200,
+      "fitness": 0.16759,
+      "mean_cov": 0.43353,
+      "success_95": 0.01,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 28.66,
+      "mean_angle_err_deg": 46.41,
+      "status_totals": {
+        "ok": 2667,
+        "unreachable": 276,
+        "out_of_bounds": 0,
+        "approach_contact": 57,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "shift_goal": {
+      "n": 100,
+      "fitness": 0.14556,
+      "mean_cov": 0.39013,
+      "success_95": 0.0,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 33.9,
+      "mean_angle_err_deg": 56.17,
+      "status_totals": {
+        "ok": 1274,
+        "unreachable": 200,
+        "out_of_bounds": 0,
+        "approach_contact": 26,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "best_val_metrics": {
+      "n": 32,
+      "fitness": 0.21026,
+      "mean_cov": 0.49918,
+      "success_95": 0.0625,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 28.78,
+      "mean_angle_err_deg": 44.76,
+      "status_totals": {
+        "ok": 405,
+        "unreachable": 75,
+        "out_of_bounds": 0,
+        "approach_contact": 0,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "train_episodes": 10528,
+    "iterations": 16,
+    "tokens": 110054
+  },
+  {
+    "condition": "C3w",
+    "session_seed": 34,
+    "test": {
+      "n": 200,
+      "fitness": 0.17618,
+      "mean_cov": 0.45541,
+      "success_95": 0.005,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 32.63,
+      "mean_angle_err_deg": 42.04,
+      "status_totals": {
+        "ok": 2641,
+        "unreachable": 229,
+        "out_of_bounds": 79,
+        "approach_contact": 51,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "shift_goal": {
+      "n": 100,
+      "fitness": 0.1476,
+      "mean_cov": 0.39467,
+      "success_95": 0.0,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 35.02,
+      "mean_angle_err_deg": 50.6,
+      "status_totals": {
+        "ok": 1273,
+        "unreachable": 153,
+        "out_of_bounds": 64,
+        "approach_contact": 10,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "best_val_metrics": {
+      "n": 32,
+      "fitness": 0.18269,
+      "mean_cov": 0.47264,
+      "success_95": 0.0,
+      "success_99": 0.0,
+      "mean_pushes": 15.0,
+      "mean_pushes_succ99": null,
+      "mean_pos_err": 28.8,
+      "mean_angle_err_deg": 44.56,
+      "status_totals": {
+        "ok": 394,
+        "unreachable": 85,
+        "out_of_bounds": 1,
+        "approach_contact": 0,
+        "no_contact": 0,
+        "policy_error": 0
+      },
+      "error_sample": null,
+      "policy_error_rate": 0.0
+    },
+    "train_episodes": 9872,
+    "iterations": 16,
+    "tokens": 119353
+  }
+]

@@ -34,6 +34,8 @@ hl_pusht_exp/
     ├── test_results.json    200 隐藏测试种子 + 100 随机目标种子的逐会话结果
     ├── all_sessions.json    16 个 LLM 会话的完整摘要（含预算账本）
     ├── c0_curve.json        零 LLM 纯进化的 56 个验证集检查点
+    ├── c0w_curve.json       弱骨架纯进化的 30 个验证集检查点
+    ├── weak_results.json    弱骨架对照（C0w vs C3w）的隐藏测试结果
     └── transfer3d_summary.json  三维迁移聚合结果（已去除逐局明细）
 ```
 
