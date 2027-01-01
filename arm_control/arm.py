@@ -109,6 +109,9 @@ class Arm:
         self._lock = threading.Lock()
         self._startup_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
+        self._motion_send_lock = threading.RLock()
+        self._hold_epoch = 0
+        self._stops_in_progress = 0
         self._cancel_enable = threading.Event()
         self._stop_unconfirmed = False
         self._stop_requested = False
@@ -169,12 +172,36 @@ class Arm:
 
     def fresh_positions(self, ids, max_age=0.25):
         """Return only current healthy positions, never commanded targets."""
+        return {mid: sample["position_rad"] for mid, (sample, _) in
+                self.fresh_motion_feedback(ids, max_age).items()}
+
+    def fresh_motion_feedback(self, ids, max_age=0.25):
+        """Read motion feedback and its timestamp from the same control sample."""
         now = time.monotonic()
         with self._lock:
-            return {mid: self._feedback[mid]["position_rad"] for mid in ids
+            return {mid: (self._feedback[mid], self._feedback_time[mid]) for mid in ids
                     if mid in self._feedback and not self._issues.get(mid)
                     and not self._comm_fail.get(mid)
                     and now - self._feedback_time.get(mid, -math.inf) <= max_age}
+
+    def hold_measured_positions(self, ids):
+        """Withdraw a position move and invalidate any old control-cycle snapshot."""
+        with self._motion_send_lock, self._lock:
+            now = time.monotonic()
+            positions = {}
+            for mid in ids:
+                pos = (self._feedback.get(mid) or {}).get("position_rad", math.nan)
+                limit = self.limiter.limit_of(mid)
+                if (not self._running or self._cancel_enable.is_set() or self._issues.get(mid)
+                        or self._comm_fail.get(mid) or now - self._feedback_time.get(mid, -math.inf) > .25
+                        or not math.isfinite(pos) or not limit.pos_min <= pos <= limit.pos_max):
+                    return False
+                positions[mid] = pos
+            self._targets.update(positions)
+            for mid, pos in positions.items():
+                self.limiter.commit(mid, pos)
+            self._hold_epoch += 1
+            return True
 
     def get_issues(self, mid=None):
         """最近一次反馈检查发现的问题"""
@@ -258,6 +285,28 @@ class Arm:
                     cur_kp if kp is None else float(kp),
                     cur_kd if kd is None else float(kd),
                 )
+            self._note_target_update()
+
+    def submit_position_targets(self, targets, max_feedback_age_s):
+        """Queue a complete motor-coordinate batch, or reject it without changes."""
+        with self._lock:
+            if not self._enabled or not self._running or self._cancel_enable.is_set():
+                return "NOT_ENABLED", None
+            now = time.monotonic()
+            for mid, value in targets.items():
+                if mid not in self._targets:
+                    return "JOINT_NOT_ENABLED", mid
+                limit = self.limiter.limit_of(mid)
+                if not limit.pos_min <= value <= limit.pos_max:
+                    return "JOINT_LIMIT", mid
+                if (now - self._feedback_time.get(mid, -math.inf) > max_feedback_age_s
+                        or self._issues.get(mid) or self._comm_fail.get(mid)):
+                    return "FEEDBACK_UNAVAILABLE", mid
+            self._targets.update(targets)
+            self._note_target_update()
+            return "ACCEPTED", None
+
+    def _note_target_update(self):
         # 帧间隔估计：同一个 20 Hz 帧内的多关节调用间隔≈0（<5 ms）忽略；跨帧调用
         # 间隔≈50 ms 计入 EMA。用于 `_step` 的帧内插值（见 `_smooth`）。
         now = time.perf_counter()
@@ -374,14 +423,17 @@ class Arm:
                 float(refs.get(mid, 0.0)), 0.0, 0.0, float(kd), params
             )
             try:
-                resp = self.transport.request(
-                    CommType.MOTION_CONTROL, mid, payload,
-                    timeout=self.cmd_timeout,
-                    match=lambda p: (
-                        p["comm_type"] == CommType.FEEDBACK and p["responder_id"] == mid
-                    ),
-                    data_area2=encode_torque(0.0, params),
-                )
+                with self._motion_send_lock:
+                    if self._cancel_enable.is_set():
+                        break
+                    resp = self.transport.request(
+                        CommType.MOTION_CONTROL, mid, payload,
+                        timeout=self.cmd_timeout,
+                        match=lambda p: (
+                            p["comm_type"] == CommType.FEEDBACK and p["responder_id"] == mid
+                        ),
+                        data_area2=encode_torque(0.0, params),
+                    )
             except Exception as exc:  # noqa: BLE001
                 self._record_error("参考系探测 ID{} 失败：{}".format(mid, exc))
                 continue
@@ -417,6 +469,8 @@ class Arm:
             raise ArmError("[ALREADY_ENABLED] 正在使能，拒绝并发启动")
         try:
             with self._lifecycle_lock:
+                if self._stops_in_progress:
+                    raise ArmError("[STOP_IN_PROGRESS] 正在停止，拒绝使能")
                 if self._stop_unconfirmed:
                     raise ArmError("[STOP_UNCONFIRMED] 上次失能发送失败，核实设备状态后重新连接")
                 self._cancel_enable.clear()
@@ -468,10 +522,11 @@ class Arm:
         attempted = []
         try:
             for m in ids:
-                if self._cancel_enable.is_set():
-                    raise ArmError("[ENABLE_CANCELLED] 使能期间收到停止请求")
-                attempted.append(m)  # An ambiguous send can still reach the drive.
-                self.transport.send(CommType.ENABLE, m, payload_enable())
+                with self._motion_send_lock:
+                    if self._cancel_enable.is_set():
+                        raise ArmError("[ENABLE_CANCELLED] 使能期间收到停止请求")
+                    attempted.append(m)  # An ambiguous send can still reach the drive.
+                    self.transport.send(CommType.ENABLE, m, payload_enable())
                 time.sleep(0.05)
             if self._cancel_enable.is_set():
                 raise ArmError("[ENABLE_CANCELLED] 使能期间收到停止请求")
@@ -567,13 +622,14 @@ class Arm:
         return base
 
     def _send_disable(self, ids, clear_fault=False):
-        self._stop_requested = True
-        for mid in ids:
-            try:
-                self.transport.send(CommType.DISABLE, mid, payload_disable(clear_fault))
-            except Exception as exc:  # noqa: BLE001
-                self._stop_unconfirmed = True
-                self._record_error(f"[STOP_UNCONFIRMED] ID{mid} 失能指令发送失败：{exc}")
+        with self._motion_send_lock:
+            self._stop_requested = True
+            for mid in ids:
+                try:
+                    self.transport.send(CommType.DISABLE, mid, payload_disable(clear_fault))
+                except Exception as exc:  # noqa: BLE001
+                    self._stop_unconfirmed = True
+                    self._record_error(f"[STOP_UNCONFIRMED] ID{mid} 失能指令发送失败：{exc}")
 
     def disable(self, ids=None, clear_fault: bool = False, verbose: bool = False):
         """
@@ -581,16 +637,11 @@ class Arm:
 
         ⚠️ 失能后电机不再出力，机械臂会因重力下坠 —— 调用前务必确认已支撑好。
         """
-        self.stop_loop()
-        ids = list(ids) if ids else list(self.ids)
-        self._send_disable(ids, clear_fault)
-        with self._lock:
-            self._targets.clear()
-            self._gains.clear()
-        self.limiter.reset()
-        self._enabled = False
+        if ids is not None and set(ids) != set(self.ids):
+            raise ArmError("[PARTIAL_DISABLE] 整臂控制循环只支持全部配置关节一起失能")
+        self._stop_drives(clear_fault=clear_fault)
         if verbose:
-            print(f"[disable] ID{ids} 停止状态：{self.stop_state}；请核对硬件状态")
+            print(f"[disable] ID{self.ids} 停止状态：{self.stop_state}；请核对硬件状态")
 
     def emergency_stop(self, verbose: bool = True):
         """
@@ -599,23 +650,38 @@ class Arm:
         注意：这只切断电机出力，**不阻止机械臂下坠**。
         真正防止损坏要靠支撑、限位、以及人及时断电。
         """
-        self.stop_loop()
-        for mid in self.ids:
-            params = self.params.get(mid)
-            if params is None:
-                continue
-            try:
-                payload = payload_motion_control(0.0, 0.0, 0.0, 0.0, params)
-                self.transport.send(
-                    CommType.MOTION_CONTROL, mid, payload,
-                    data_area2=encode_torque(0.0, params),
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._record_error(f"[STOP_UNCONFIRMED] ID{mid} 零力矩指令发送失败：{exc}")
-        self._send_disable(self.ids)
-        self._enabled = False
+        self._stop_drives(zero_torque=True)
         if verbose:
             print("[急停] 已请求停止控制并发送零力矩/失能指令；请核对硬件状态")
+
+    def _stop_drives(self, *, clear_fault=False, zero_torque=False):
+        with self._lifecycle_lock:
+            self._stops_in_progress += 1
+        try:
+            self.stop_loop(timeout=0)
+            # A pending calculation may outlive the stop; it cannot send after
+            # this fence. An in-flight serial transaction finishes first.
+            with self._motion_send_lock:
+                if zero_torque:
+                    for mid in self.ids:
+                        params = self.params[mid]
+                        try:
+                            self.transport.send(
+                                CommType.MOTION_CONTROL, mid,
+                                payload_motion_control(0., 0., 0., 0., params),
+                                data_area2=encode_torque(0., params),
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            self._record_error(f"ID{mid} 零力矩指令发送失败：{exc}")
+                self._send_disable(self.ids, clear_fault)
+                with self._lock:
+                    self._targets.clear()
+                    self._gains.clear()
+                self.limiter.reset()
+                self._enabled = False
+        finally:
+            with self._lifecycle_lock:
+                self._stops_in_progress -= 1
 
     # ------------------------------------------------------------------
     # 控制循环
@@ -672,6 +738,7 @@ class Arm:
 
     def _step(self, dt: float):
         with self._lock:
+            hold_epoch = self._hold_epoch
             targets = dict(self._targets)
             gains = dict(self._gains)
             feedback = {m: dict(f) for m, f in self._feedback.items() if f}
@@ -753,23 +820,28 @@ class Arm:
                 self._halt_on_fault(f"[INVALID_COMMAND] {exc}")
                 return
 
-            resp = self._send_mit(mid, cmd)
-            fb = self._parse_feedback(resp, mid) if resp is not None else None
-            if not fb or fb.get("position_rad") is None or not math.isfinite(float(fb["position_rad"])):
-                fails = self._comm_fail.get(mid, 0) + 1
-                self._comm_fail[mid] = fails
-                if fails >= self.max_consecutive_errors:
-                    self._halt_on_fault(f"[FEEDBACK_LOST] ID{mid} 连续 {fails} 帧无有效反馈")
+            with self._motion_send_lock:
+                if (not self._running or self._cancel_enable.is_set()
+                        or hold_epoch != self._hold_epoch):
                     return
-                continue
-
-            self._comm_fail[mid] = 0
-            self.limiter.commit(mid, cmd["pos"])
-            issues = self.limiter.check_feedback(mid, fb, expect_enabled=True)
-            with self._lock:
-                self._feedback[mid] = fb
-                self._feedback_time[mid] = time.monotonic()
-                self._issues[mid] = issues
+                resp = self._send_mit(mid, cmd)
+                fb = self._parse_feedback(resp, mid) if resp is not None else None
+                if not fb or fb.get("position_rad") is None or not math.isfinite(float(fb["position_rad"])):
+                    fails = self._comm_fail.get(mid, 0) + 1
+                    self._comm_fail[mid] = fails
+                    if fails < self.max_consecutive_errors:
+                        continue
+                else:
+                    fails = self._comm_fail[mid] = 0
+                    self.limiter.commit(mid, cmd["pos"])
+                    issues = self.limiter.check_feedback(mid, fb, expect_enabled=True)
+                    with self._lock:
+                        self._feedback[mid] = fb
+                        self._feedback_time[mid] = time.monotonic()
+                        self._issues[mid] = issues
+            if fails:
+                self._halt_on_fault(f"[FEEDBACK_LOST] ID{mid} 连续 {fails} 帧无有效反馈")
+                return
             if issues:
                 self._halt_on_fault(f"[DRIVE_UNHEALTHY] ID{mid} {'；'.join(issues)}")
                 return

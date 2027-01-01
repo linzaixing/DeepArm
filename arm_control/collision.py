@@ -114,6 +114,30 @@ def segment_distance(p1, p2, q1, q2) -> float:
 # --------------------------------------------------------------------------
 # 检测器
 # --------------------------------------------------------------------------
+class ModelCollisionChecker:
+    """Use the same collision shapes as the MuJoCo model for replay admission."""
+
+    def __init__(self):
+        import mujoco
+        from arm_control.mujoco_arm import _model
+
+        self.mj = mujoco
+        self.model = _model()
+        self.data = mujoco.MjData(self.model)
+
+    def contacts(self, q_rad, gripper_rad):
+        from arm_control.kinematics import ARM_JOINT_NAMES
+        from arm_control.mujoco_arm import GRIPPER_JOINT, GRIPPER_RATIO
+
+        for name, value in zip(ARM_JOINT_NAMES, q_rad, strict=True):
+            self.data.joint(name).qpos[0] = value
+        self.data.joint(GRIPPER_JOINT).qpos[0] = GRIPPER_RATIO * gripper_rad
+        self.mj.mj_forward(self.model, self.data)
+        return sorted({tuple(sorted((self.model.body(self.model.geom_bodyid[c.geom1]).name or "world",
+                                     self.model.body(self.model.geom_bodyid[c.geom2]).name or "world")))
+                       for c in self.data.contact if c.dist < -1e-6})
+
+
 class SelfCollisionChecker:
     """
     自碰撞检测器（骨骼/胶囊近似）。

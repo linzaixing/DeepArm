@@ -140,16 +140,27 @@ def prepare_replay(arm, traj, *, rate=100.0, speed=1.0, smooth=False, loop=1, ma
     if loop > 1 and any(abs(a-b) > .005 for a, b in zip(dense[0][1], dense[-1][1])):
         raise TeachError("[TRAJ_START] 非闭合轨迹不能循环回放")
 
-    from arm_control.collision import SelfCollisionChecker
+    from arm_control.collision import ModelCollisionChecker, SelfCollisionChecker
 
     checker = SelfCollisionChecker()
+    try:
+        mesh_checker = ModelCollisionChecker()
+    except Exception as exc:
+        raise TeachError("[TRAJ_COLLISION] 无法加载完整碰撞模型，拒绝真机回放") from exc
     columns = {m: ids.index(m) for m in ARM_JOINT_IDS}
+    gripper_column = ids.index(6) if 6 in ids else None
+    held_gripper = arm.fresh_positions([6]).get(6) if gripper_column is None and 6 in arm.limiter else 0.
+    if held_gripper is None:
+        raise TeachError("[TRAJ_FEEDBACK] 缺少未参与轨迹的夹爪实测位置")
 
     def check(row):
-        q = [math.degrees(sign[m] * (row[columns[m]] - m0[m])) for m in ARM_JOINT_IDS]
-        result = checker.check(q)
+        q = [sign[m] * (row[columns[m]] - m0[m]) for m in ARM_JOINT_IDS]
+        result = checker.check([math.degrees(value) for value in q])
         if result["collision"]:
             raise TeachError(f"[TRAJ_COLLISION] 自碰撞粗筛拒绝：{result['min_pair_names']}")
+        collisions = mesh_checker.contacts(q, held_gripper if gripper_column is None else row[gripper_column])
+        if collisions:
+            raise TeachError(f"[TRAJ_COLLISION] 模型几何接触拒绝：{collisions}")
 
     prior = [measured[m] for m in ids]
     check(prior)
@@ -159,6 +170,7 @@ def prepare_replay(arm, traj, *, rate=100.0, speed=1.0, smooth=False, loop=1, ma
             if any(abs(b-a) > (arm.limiter.limit_of(m).max_vel + .001) * dt
                    for m, a, b in zip(ids, prior, row)):
                 raise TeachError(f"[TRAJ_TIMING] 第 {index} 帧超关节速度；请降低回放速度")
+        # Gripper opening changes the tool geometry even when all five arm axes hold.
         count = max(1, math.ceil(max(abs(b-a) for a, b in zip(prior, row)) / .012))
         for i in range(1, count + 1):
             check([a + (b-a)*i/count for a, b in zip(prior, row)])

@@ -462,7 +462,7 @@ class GraspRunner:
     # ------------------------------------------------------------ 工具
     def _result(self, **kw):
         out = {"ok": False, "reason": "", "rounds": 0, "err_px": None,
-               "converged": False, "descended_m": 0.0, "closed": False,
+               "converged": False, "descended_m": 0.0, "closed": False, "close_commanded": False,
                "travel": {}, "jac": None, "log": list(self.logs), "ms": 0}
         out.update(kw)
         return out
@@ -829,6 +829,10 @@ class GraspRunner:
         det_c, _s = await self._frame(hsv_range, min_area, morph_ksize)
         e_final = pixel_error(det_c, aim) if det_c else None
         err_final = error_norm(e_final)
+        if (not det_c or not det_c.get("found") or err_final is None
+                or not math.isfinite(err_final) or err_final >= float(tol_px)):
+            return self._result(reason="最终图像未确认对准，已取消下降和合爪",
+                                rounds=rounds, travel=_out(), jac=jac, ms=_ms())
         await self._say("已对准：{} 轮，残余 {} px，行程 {}".format(
             rounds, "NA" if err_final is None else round(err_final, 2),
             " ".join("ID{}={:.3f}".format(m, travel[m]) for m in self.ids)))
@@ -847,7 +851,7 @@ class GraspRunner:
             await self._say("已下降 {:.4f} m".format(descended))
 
         # ---- 合爪 ----
-        closed = False
+        close_commanded = False
         if close:
             why = self._stop_reason() or ("已超过总超时" if time.perf_counter() >= t0 + timeout else "")
             if why:
@@ -857,15 +861,16 @@ class GraspRunner:
                 return self._result(reason="已对准但未提供合爪回调", ms=_ms(), **base)
             try:
                 await self.close_gripper()
-                closed = True
-                await self._say("夹爪已闭合")
+                close_commanded = True
+                await self._say("已提交合爪目标，实际夹爪状态需另行确认")
             except Exception as exc:  # noqa: BLE001
                 return self._result(reason="合爪失败：{}: {}".format(
                     type(exc).__name__, exc), descended_m=round(descended, 4),
                     ms=_ms(), **base)
 
-        return self._result(ok=True, reason="完成", descended_m=round(descended, 4),
-                            closed=closed, ms=_ms(), **base)
+        return self._result(ok=True, reason="合爪目标已提交" if close_commanded else "完成",
+                            descended_m=round(descended, 4), close_commanded=close_commanded,
+                            closed=None if close_commanded else False, ms=_ms(), **base)
 
 
 def checked_descent(before, after, requested):

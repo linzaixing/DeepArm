@@ -29,6 +29,8 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
+from concurrent.futures import Future
+from uuid import uuid4
 
 try:  # websockets >= 13 的新 asyncio 实现
     from websockets.asyncio.client import connect as _ws_connect
@@ -73,6 +75,7 @@ class DeepArmWsClient:
         self._latest_t = 0.0
         self._frames = 0
         self._logs = deque(maxlen=int(log_size))
+        self._target_requests = {}
 
         self._ready = threading.Event()
         self._ready_error = None
@@ -205,6 +208,23 @@ class DeepArmWsClient:
             raise DeepArmWsError("下发失败 {}：{}: {}".format(
                 msg.get("type"), type(exc).__name__, exc))
 
+    def request_targets(self, targets, timeout: float = 2.0) -> dict:
+        """Send one batch and wait for its admission receipt (not arrival)."""
+        request_id = uuid4().hex
+        result = Future()
+        with self._lock:
+            self._target_requests[request_id] = result
+        try:
+            self.send({"type": "set_target_batch", "request_id": request_id,
+                       "targets": [{"id": int(mid), "pos": float(pos)} for mid, pos in targets.items()]},
+                      timeout=timeout)
+            return result.result(timeout=timeout)
+        except TimeoutError as exc:
+            raise DeepArmWsError("未收到关节批量回执；是否受理未知，请核对当前目标") from exc
+        finally:
+            with self._lock:
+                self._target_requests.pop(request_id, None)
+
     # ------------------------------------------------------------------
     # 内部：asyncio 主循环（跑在后台线程）
     # ------------------------------------------------------------------
@@ -269,6 +289,11 @@ class DeepArmWsClient:
         elif kind == "log":
             with self._lock:
                 self._logs.append(str(data.get("msg", "")))
+        elif kind == "target_batch_result" and isinstance(data.get("request_id"), str):
+            with self._lock:
+                pending = self._target_requests.get(data["request_id"])
+                if pending is not None and not pending.done():
+                    pending.set_result(data)
         else:
             # traj_list / camera / grasp_result / temp_alarm 等：仅记日志
             with self._lock:

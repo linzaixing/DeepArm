@@ -212,24 +212,6 @@ CART_WORKSPACE_RECOVER = 0.05
 #: 服务端 `_rcm_tick` 还会**再钳一次**（客户端限速不可信）。
 RCM_ANG_VEL = 1.0
 
-#: 进笛卡尔前「先回软件零位」的触发阈值（rad，URDF 空间逐关节，ID5 折圈比较）。
-#: 摇杆映射以**当前末端**的圆柱坐标为基准（推上=径向向外）：贴轴折叠位形的
-#: 径向/切向基向量方向不定且随运动旋转、切向还在奇异区 —— 从那里起步的 IK
-#: 方向手感与零位处完全对不上（2026-10-10 用户实测「方向怪怪的」）。
-#: 软件零位（home_q）才是所有方向手感的校准基准 ⇒ 进门先回零，方向才可预期。
-#: ⚠️ 必须大于 kp=30 无重力前馈时的 ID3 **静态重力误差**（τ_g/kp ≈ 0.10 rad，
-#:    2026-10-11 真机实测：ID3 偏差停在 0.103 不动）——阈值低于它会出现
-#:    「触发回零 → 永远到不了位 → 超时拒绝」的死循环。
-CART_ENTRY_HOME_TOL = 0.15
-#: 回软件零位的到位判据（rad，电机空间目标-实测）与超时（s）。
-#: 同样受静态重力误差约束：判据 ≤ 0.15（≈ kp=30 下 ID3 的物理可达精度）。
-CART_ENTRY_HOME_SETTLE = 0.15
-CART_ENTRY_HOME_TIMEOUT = 12.0
-#: 超时兜底：回零 12s 后偏差仍 ≤ 它（0.25 rad ≈ 14°）就**带偏差进门** ——
-#: 位形离零位足够近，方向基准已成立；硬拒绝只会让用户永远进不了 IK。
-#: 只有偏差更大（臂被卡住/目标根本没被跟踪）才原地停住并拒绝。
-CART_ENTRY_HOME_GIVEUP = 0.25
-
 #: 扩窗在进门容差之外**额外多给的抖动余量**（rad）：使能后重力会让关节微垂
 #: （零点几 mrad），扩窗边界只留 margin 时，`limit_excess` 的余量恰好被消耗
 #: 光，微小抖动就报「越界 0.000 被拒」（2026-10-11 真机日志实录）——多留
@@ -631,9 +613,9 @@ class ArmWebManager:
         #: 当前是否处于笛卡尔模式（False = 关节/正运动学）
         self._cart_mode = False
         #: 正在进入笛卡尔模式（set_cart_mode(on=True) 置位，进门成功/失败都清除）。
-        #: 快照带 `cart_entering` 下发：真机进门要先限速回软件零位（可达数秒），
+        #: 快照带 `cart_entering` 下发，表示正在校验实测位姿并接管。
         #: 期间 cart_mode 仍是 False —— 手机端若只看 cart_mode 会以为「点了没反应/
-        #: 被弹回关节模式」，用户就会再点一次。App 据此显示「回零中…」并禁用开关。
+        #: 结束时广播最终模式与校验结果。
         self._cart_entering = False
         #: 惰性构造的逆解器 + 限速/工作空间参数（连接时清空，避免跨连接复用）
         self._cart_solver = None
@@ -644,7 +626,6 @@ class ArmWebManager:
         #: 逆解告警节流（接近奇异/无反馈不能每帧刷屏）
         self._cart_warn_t = 0.0
         self._cart_sigma_info_t = 0.0
-        self._enable_done_t = 0.0
         self._cart_error = ""
         #: σ_min 告警阈值（由解出来的 solver 填）；低于它只**告警**不阻断
         self._cart_sigma_warn = 0.06
@@ -1107,8 +1088,7 @@ class ArmWebManager:
                                  "m0": {m: float(mp["m0"][m]) for m in ARM_IDS
                                         if m in mp["m0"]},
                                  # 软件零位（zero_calib 2026-10-10 起写入）：
-                                 # 供快照 qz 展示 + 进 IK 前自动回零（两者都
-                                 # 不参与 URDF 换算，m0 才是锚点）
+                                  # 供快照显示相对软件零位的关节角；m0 仍是 URDF 锚点。
                                  "home_motor": dict(mp.get("home_motor") or {}),
                                  "home_q": dict(mp.get("home_q") or {})}
                 await self.log("info", "重力映射已加载（{}）：{}（关键关节可信，总比例 {:.2f}）"
@@ -1175,8 +1155,8 @@ class ArmWebManager:
         self._cart_block_at = None
         self._cart_block_kind = ""
         self._cart_bb.clear()          # 新会话：上一连接的黑匣子已落盘，缓冲清空
-        # 新连接：清掉上一次连接留下的「抓取中止」标志（否则第一次抓取会立即被中止）
-        self._grab_stop.clear()
+        # 新连接使用新的标志；旧抓取任务仍持有已取消的标志。
+        self._grab_stop = threading.Event()
         self._grab_busy = False
         self._cam_gen += 1
         self._camera_slot_locks = {kind: asyncio.Lock() for kind in self.CAM_KINDS}
@@ -1330,12 +1310,6 @@ class ArmWebManager:
             await self.broadcast(self.snapshot())
             return
         self._home = dict(pos)
-        #: 使能流程**全部完成**（含健康检查/起始位姿记录）的时刻。
-        #: App 会在快照 enabled 翻转时立刻请求进 IK，而 `arm.is_enabled` 在
-        #: `arm.enable()` 内部就已为 True——若回零在使能收尾（锁位/对齐）期间
-        #: 抢跑写目标，两者互相踩踏：回零目标被使能收尾覆盖、或读到位姿不一致
-        #: 的反馈（2026-10-11 真机：回零 12s 后偏差 2.183 rad 超时拒绝）。
-        self._enable_done_t = time.time()
         # 每次使能都当作新一轮温度巡检：巡检只在 enabled 时跑，失能期间发生的变化
         # （比如温度掉回 45℃）不会被观察到，留着旧的报警集合会导致「再热起来也不报」。
         self._temp_alarm_ids = set()
@@ -1522,35 +1496,43 @@ class ArmWebManager:
         """
         if self.arm is None:
             return
+        if not math.isfinite(window) or self._motion_owner() not in ("idle", "cart", "rcm"):
+            await self.log("warn", "活动窗口无效，或当前任务不允许调整窗口")
+            return
         window = max(0.05, min(3.0, float(window)))
-        fb = self.arm.get_feedback()
-        ids = list(self.arm.limiter.ids)
+        arm = self.arm
+        fb = arm.get_feedback()
+        ids = [mid for mid in arm.limiter.ids if arm.limiter.limit_of(mid).multi_turn]
+        fresh = getattr(arm, "fresh_positions", None)
+        positions = fresh(ids) if fresh else {mid: (fb.get(mid) or {}).get("position_rad") for mid in ids}
+        windows, model_windows = {}, {}
         for mid in ids:
-            f = fb.get(mid) or {}
-            pos = f.get("position_rad")
-            if pos is None:
-                await self.log("error", "ID{} 无反馈，拒绝重建窗口".format(mid))
+            pos = positions.get(mid)
+            if pos is None or not math.isfinite(pos):
+                await self.log("error", "ID{} 无有效反馈，拒绝重建全部窗口".format(mid))
                 return
-            lim = self.arm.limiter.limit_of(mid)
-            if not lim.multi_turn:
-                # 单圈行程关节（夹爪 ID6）：行程本身就是物理极限，没有「活动窗口」可言。
-                # 若照收窄成「当前位姿 ±window」，`gripper("open"/"close")` 取的
-                # pos_min/pos_max 就不再是 0/1.71 —— 真机反馈「夹爪开合大小不对、
-                # 张不到最大位置」正是这个机制（`enable()` 会按 DEFAULT_WINDOW 收窄一次）。
-                continue
+            lim = arm.limiter.limit_of(mid)
             lo, hi = float(pos) - window, float(pos) + window
             if not lim.relative_window:
-                # 绝对限位（实测全行程）：只在其内部收窄
                 lo, hi = max(lo, lim.pos_min), min(hi, lim.pos_max)
-                if lo > hi:
-                    await self.log("warn", "ID{} 实测 {:+.3f} 不在行程 [{:+.3f},{:+.3f}] 内，"
-                                           "保持原限位".format(mid, pos, lim.pos_min, lim.pos_max))
-                    continue
-            if self.mode == "sim" and self.arm.engine == "mujoco" and lim.relative_window:
-                if not self.arm.set_joint_window(mid, lo, hi):
-                    await self.log("warn", "ID{} 无可用的仿真活动窗口，保持原限位".format(mid))
+                if not (lo < hi and lo <= pos <= hi):
+                    await self.log("warn", "ID{} 实测超出当前行程，保持全部原限位".format(mid))
+                    return
+            if getattr(arm, "engine", None) == "mujoco" and lim.relative_window:
+                model_windows[mid] = (lo, hi)
             else:
-                lim.pos_min, lim.pos_max = lo, hi
+                windows[mid] = (lo, hi)
+        if model_windows and not arm.set_joint_windows(model_windows):
+            await self.log("warn", "仿真活动窗口无交集，保持全部原限位")
+            return
+        if windows:
+            with arm._lock:
+                for mid, (lo, hi) in windows.items():
+                    lim = arm.limiter.limit_of(mid)
+                    lim.pos_min, lim.pos_max = lo, hi
+                    last = arm.limiter.last_command(mid)
+                    if last is not None and not lo <= last <= hi:
+                        arm.limiter.commit(mid, positions[mid])
         self._window = window
         await self.log("info", "活动窗口已收窄：当前位姿 ±{:.3f} rad（不超过实测全行程）".format(window))
         await self.broadcast(self.snapshot())
@@ -1569,6 +1551,32 @@ class ArmWebManager:
             await self.log("warn", f"[MOTION_BUSY] {current} 状态下拒绝写入关节目标")
             return
         self._write_target(mid, pos)
+
+    def set_target_batch(self, rows):
+        if not self._require_enabled():
+            return {"accepted": False, "code": "NOT_ENABLED"}
+        if self._motion_owner() != "idle":
+            return {"accepted": False, "code": "MOTION_BUSY"}
+        arm = self.arm
+        if not isinstance(rows, list) or not 1 <= len(rows) <= len(arm.limiter.ids):
+            return {"accepted": False, "code": "INVALID_TARGETS"}
+        targets = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                return {"accepted": False, "code": "INVALID_TARGETS"}
+            mid, pos = row.get("id"), row.get("pos")
+            if type(mid) is not int or mid not in arm.limiter:
+                return {"accepted": False, "code": "UNKNOWN_JOINT"}
+            if mid in targets:
+                return {"accepted": False, "code": "DUPLICATE_JOINT", "joint_id": mid}
+            try:
+                if type(pos) not in (int, float) or not math.isfinite(pos):
+                    raise ValueError("invalid position")
+            except (ValueError, OverflowError):
+                return {"accepted": False, "code": "INVALID_POSITION", "joint_id": mid}
+            targets[mid] = float(pos)
+        code, mid = arm.submit_position_targets(targets, .25)
+        return {"accepted": code == "ACCEPTED", "code": code, "joint_id": mid}
 
     def _write_target(self, mid, pos):
         """Local write primitive; external callers must go through set_target."""
@@ -1595,6 +1603,9 @@ class ArmWebManager:
         # 瞬时指令闸门：示教 / 回放 / 抓取正在进行时不许插一脚（会抢同一批关节）
         if not await self._require_no_owner("点动"):
             return
+        if self._motion_owner() in ("cart", "rcm"):
+            await self.log("warn", "末端控制模式下不接受单关节增量，请先切回关节模式")
+            return
         mid = int(mid)
         # ⚠️ 柔顺模式下**所有**关节 kp=0，位置指令不产生任何位置力矩 —— 旧版这里是
         #    **静默无反应**（用户实测「柔顺后手柄控不了 ID1–ID5，而夹爪能动」，因为
@@ -1606,6 +1617,8 @@ class ArmWebManager:
             await self.set_compliant(False)
             if self._compliant:      # 退出失败（无反馈）→ 不点动，避免假动作
                 return
+        if self._motion_owner() != "idle" or not self.enabled:
+            return
         try:
             self._increment_target(mid, delta)
         except Exception as exc:  # noqa: BLE001
@@ -1799,14 +1812,14 @@ class ArmWebManager:
         Returns: 是否全部对齐成功；`strict=True` 时有一个关节没反馈就立刻返回 False
                  （宁可不切也不能带着陈旧基准恢复增益）。
         """
-        ok = True
-        for mid in ids:
-            pos = (fb.get(mid) or {}).get("position_rad")
-            if pos is None:
-                ok = False
-                if strict:
-                    return False
-                continue
+        ids = list(ids)
+        positions = {mid: (fb.get(mid) or {}).get("position_rad") for mid in ids}
+        valid = {mid: pos for mid, pos in positions.items()
+                 if pos is not None and math.isfinite(float(pos))}
+        ok = len(valid) == len(ids)
+        if strict and not ok:
+            return False
+        for mid, pos in valid.items():
             self.arm.set_target(mid, pos)
             self.arm.limiter.commit(mid, pos)
         return ok
@@ -2119,110 +2132,6 @@ class ArmWebManager:
         except Exception:  # noqa: BLE001
             return None
 
-    async def _cart_home_before_entry(self, mp: dict) -> str:
-        """
-        进笛卡尔前**先回到软件零位**（`sign_mapping.json` 的 `home_motor` 姿态）。
-
-        为什么进门要先回零：摇杆映射以**当前末端**的圆柱坐标为基准
-        （推上 = 沿径向远离基座）。从折叠停靠位（贴轴）直接进 IK，径向/切向
-        基向量方向不定、切向还在奇异区，方向手感与零位处完全对不上 ——
-        软件零位才是方向手感的校准基准（2026-10-10 用户实测「方向怪怪的」）。
-
-        行为：
-          * 当前位姿偏离 `home_q` 任一关节 ≤ `CART_ENTRY_HOME_TOL` → 原位进门
-            （作业中短暂切模式不折腾）。
-          * 偏离较大 → 目标设为软件零位（**多圈关节取最近等价角**，避免 ID5
-            绕整圈），由限幅器限速逼近，等收敛（≤ `CART_ENTRY_HOME_TIMEOUT`）。
-          * 超时 → 目标对齐实测（原地停住），返回拒绝原因（不带着悬空目标进 IK）。
-          * 映射缺 `home_motor`（旧标定文件）→ 跳过回零，原位进门。
-
-        Returns:
-            "" 表示可以继续进门；否则为拒绝原因。
-        """
-        hm = mp.get("home_motor") or {}
-        hq = mp.get("home_q") or {}
-        if not hm or not hq or self.arm is None or not self.enabled:
-            return ""
-        # ⚠️ 使能收尾竞态防护：App 在快照 enabled 翻转的瞬间就请求进 IK，此时
-        #    使能流程可能还没完全结束（锁位/起始位姿记录）。等 1.0s 让使能收尾
-        #    落定，否则回零目标可能与使能收尾互相踩踏（2026-10-11 真机 2.183 rad）。
-        if self._enable_done_t > 0.0:
-            wait = 1.0 - (time.time() - self._enable_done_t)
-            if wait > 0.0:
-                await asyncio.sleep(wait)
-        fb = self.arm.get_feedback()
-        dev = {}
-        for mid in ARM_IDS:
-            m = (fb.get(mid) or {}).get("position_rad")
-            if m is None or not math.isfinite(float(m)):
-                return ""
-            q_cur = float(mp["sign"][mid]) * (float(m) - float(mp["m0"][mid]))
-            d = q_cur - float(hq[mid])
-            dev[mid] = (d + math.pi) % (2.0 * math.pi) - math.pi   # ID5 折圈
-        worst = max(dev, key=lambda m: abs(dev[m]))
-        if abs(dev[worst]) <= CART_ENTRY_HOME_TOL:
-            return ""
-        await self.log(
-            "warn", "进入逆运动学：当前偏离软件零位（{}），先以限幅器限速回到"
-            "软件零位再接管 —— 摇杆方向以零位为基准才符合直觉".format(
-                "、".join("ID{} {:+.2f}".format(m, dev[m])
-                          for m in sorted(dev) if abs(dev[m]) > 0.05)))
-        # 目标 = 软件零位读数；多圈关节取**最近等价角**（否则 ID5 会绕整圈）
-        tgt = {}
-        for mid in ARM_IDS:
-            m = (fb.get(mid) or {}).get("position_rad")
-            tgt[mid] = float(m) + ((float(hm[mid]) - float(m) + math.pi)
-                                   % (2.0 * math.pi) - math.pi)
-        for mid in ARM_IDS:
-            try:
-                self.arm.set_target(mid, tgt[mid])
-            except Exception:  # noqa: BLE001
-                pass
-        deadline = time.time() + CART_ENTRY_HOME_TIMEOUT
-        err = None
-        while time.time() < deadline:
-            fb2 = self.arm.get_feedback()
-            errs = []
-            for mid in ARM_IDS:
-                m = (fb2.get(mid) or {}).get("position_rad")
-                if m is None:
-                    continue
-                errs.append(abs(tgt[mid] - float(m)))
-            err = max(errs) if errs else None
-            if err is not None and err <= CART_ENTRY_HOME_SETTLE:
-                break
-            if not self.enabled:
-                return "回软件零位期间被急停/失能"
-            await asyncio.sleep(0.05)
-        if err is None:
-            # 原地停住：目标对齐实测，绝不带着悬空目标进 IK
-            self._align_targets(self.arm.get_feedback(),
-                                list(self.arm.limiter.ids), strict=True)
-            return "回软件零位超时（读不到反馈）——已原地停住"
-        if err > CART_ENTRY_HOME_GIVEUP:
-            # 原地停住：目标对齐实测，绝不带着悬空目标进 IK。
-            # 逐关节明细：超时偏差远大于初始 dev 时（如 2026-10-11 的 2.183），
-            # 说明是「目标被覆盖/关节被钳制/运动方向异常」，必须能看出是谁。
-            fb3 = self.arm.get_feedback()
-            detail = "；".join(
-                "ID{} 目标{:+.3f}→实测{}（差{:+.3f}）".format(
-                    mid, tgt[mid],
-                    ("{:+.3f}".format(m) if m is not None else "无反馈"),
-                    ((m - tgt[mid]) if m is not None else float("nan")))
-                for mid in ARM_IDS
-                for m in [(fb3.get(mid) or {}).get("position_rad")])
-            self._align_targets(fb3, list(self.arm.limiter.ids), strict=True)
-            return ("回软件零位超时（最大偏差 {:.3f} rad > {:.2f}）——已原地停住。"
-                    "逐关节：{}".format(err, CART_ENTRY_HOME_GIVEUP, detail))
-        if err > CART_ENTRY_HOME_SETTLE:
-            await self.log(
-                "warn", "回软件零位超时，但到位偏差 {:.3f} rad ≤ {:.2f}（多为 kp=30 "
-                "下的静态重力误差，非卡住）——带偏差进门，方向基准已成立".format(
-                    err, CART_ENTRY_HOME_GIVEUP))
-        else:
-            await self.log("info", "已回到软件零位（最大偏差 {:.3f} rad），接管笛卡尔控制".format(err))
-        return ""
-
     def _cart_widen_soft_to_pose(self, mp: dict) -> str:
         """
         进笛卡尔前的**单向扩窗**：当前位形超出 `ARM_SOFT_LIMITS`（折叠停靠位形
@@ -2309,6 +2218,13 @@ class ArmWebManager:
         if solver is None or self.arm is None or not self._cart_cfg:
             return []
         fb = self.arm.get_feedback()
+        fresh = getattr(self.arm, "fresh_positions", None)
+        if fresh is not None:
+            positions = fresh(self.arm.limiter.ids)
+            if len(positions) != len(self.arm.limiter.ids):
+                return ["关节反馈过期或驱动状态异常，无法接管"]
+            for mid, position in positions.items():
+                fb[mid] = dict(fb.get(mid) or {}, position_rad=position)
         q = {}
         for mid in ARM_IDS:
             m = (fb.get(mid) or {}).get("position_rad")
@@ -2359,7 +2275,7 @@ class ArmWebManager:
           凡是「下发位置指令」的新入口都必须先无扰动退出柔顺（jog/home/回放/
           笛卡尔同一条规则，这是该根因的第三次复发后定下的通用条款）。
         * 使能 / 非柔顺 / sign-m0 映射 / 逆解器可用。
-        * 进门前先回软件零位（方向基准，见 `_cart_home_before_entry`）。
+        * 从当前实测位姿原位接管，不为切模式自动回软件零位。
         * 单向扩窗（折叠停靠位形是常态，见 `_cart_widen_soft_to_pose`）。
         * 位形门禁 `_cart_pose_gate`：软限位盒 + 工作空间盒 + σ_max。
           RCM 的固定点 = 当前 tcp，其「在盒内」由这里的②（工作空间超出量
@@ -2380,10 +2296,6 @@ class ArmWebManager:
                            "sign_mapping.json 后重新连接）")
         if not reasons and self._cart_get_solver() is None:
             reasons.append(self._cart_error or "逆解不可用")
-        if not reasons:
-            _home_err = await self._cart_home_before_entry(mp)
-            if _home_err:
-                reasons.append(_home_err)
         if not reasons:
             widened = self._cart_widen_soft_to_pose(mp)
             if widened:
@@ -2426,12 +2338,7 @@ class ArmWebManager:
         if _reason:
             return
 
-        # ---- 进入笛卡尔模式：先把「进入中」亮给所有前端 ----
-        # 真机进门要先限速回软件零位（`_cart_home_before_entry`，可达数秒），期间
-        # 快照的 cart_mode 仍是 False —— 手机端若只认 cart_mode，会把这段过程误读成
-        # 「点了没反应 / 被弹回关节模式」而再点一次（2026-10-11 用户实测）。
-        # 这里先置 `cart_entering=True` 并广播，App 据此显示「回零中…」并禁用开关；
-        # 进门成功/失败都由 finally 清除并广播最终态（cart_mode 与拒绝原因都在日志里）。
+        # Keep the pending flag while checking the measured pose and taking control.
         self._cart_entering = True
         await self.broadcast(self.snapshot())
         try:
@@ -2444,8 +2351,9 @@ class ArmWebManager:
                 return
 
             # 切换前对齐：目标与增量基准都设成实测位置，保证切换瞬间误差为 0
-            if not self._align_targets(self.arm.get_feedback(),
-                                       list(self.arm.limiter.ids), strict=True):
+            fb = self.arm.get_feedback() if self.enabled else {}
+            if not self.enabled or self._motion_owner() not in ("idle", "rcm") or not self._align_targets(
+                    fb, self.arm.limiter.ids, strict=True):
                 await self.log("error", "ID 无反馈，拒绝进入笛卡尔模式（避免切换瞬间猛冲）")
                 self._cart_mode = False
                 return
@@ -2496,7 +2404,7 @@ class ArmWebManager:
         * 与笛卡尔互斥：进门先**正式**退出笛卡尔（无扰动对齐 + 黑匣子落盘），
           出门恢复关节模式。进笛卡尔也会自动退出 RCM（见 `set_cart_mode`）。
         * 门禁**复用进笛卡尔的那一套**（`_ik_entry_gates`：使能/非柔顺/映射/
-          逆解器/回零/扩窗/位形门禁）——固定点 = 当前 tcp，「在盒内」由位形
+          逆解器/扩窗/位形门禁）——固定点 = 当前 tcp，「在盒内」由位形
           门禁的工作空间闸一并保证（RCM 求解本身不做工作空间盒钳制：tcp 可以
           出盒，进入时刻的固定点才是约束）。
         * 进门成功记录 `self._rcm_pivot`（当前 FK 的 tool_tcp 位置）；之后每帧
@@ -2593,6 +2501,8 @@ class ArmWebManager:
             return
         self._rcm_pivot = [float(p_piv[0]), float(p_piv[1]), float(p_piv[2])]
         self._rcm_solver = solver
+        if self.mode == "sim":
+            self._sync_rcm_sim_limits()
         self._rcm_mode = True
         await self.log("info", "已进入定点旋转（RCM）模式：固定点 p=({:+.3f}, {:+.3f}, {:+.3f})"
                                "（{}），摇杆/轮盘控制姿态绕它旋转（角速度上限 {:.2f} rad/s）".format(
@@ -2600,6 +2510,13 @@ class ArmWebManager:
                                     self._rcm_pivot[2], "模型两爪尖中心" if self.mode == "sim" else "工具参考点",
                                     RCM_ANG_VEL))
         await self.broadcast(self.snapshot())
+
+    def _sync_rcm_sim_limits(self):
+        for mid in ARM_IDS:
+            lim = self.arm.limiter.limit_of(mid)
+            self._rcm_solver.soft[mid] = tuple(sorted(
+                self._cart_sign[mid] * (value - self._cart_m0[mid])
+                for value in (lim.pos_min, lim.pos_max)))
 
     def _rcm_tick(self, droll, dpitch, dt, factor: float = 1.0) -> dict:
         """
@@ -2614,7 +2531,7 @@ class ArmWebManager:
 
         与 `_cart_tick` 的区别：
         * **不做工作空间盒钳制**：tcp 可以出盒，进入时刻的固定点才是约束；
-        * droll/dpitch 在服务端**再钳一次** `±RCM_ANG_VEL×dt`（客户端限速不可信）；
+        * 客户端已应用速度档，服务端再按该档限制合成角增量，不重复乘速度档；
         * 回中零帧（droll=dpitch=0）直接短路返回 ok：目标本来就不动，不求逆解
           —— 网页端 rcm 模式 30Hz 连发含零帧，逐帧求解是白算 SVD 还可能误触
           σ 告警。
@@ -2639,16 +2556,30 @@ class ArmWebManager:
                 and math.isfinite(droll) and math.isfinite(dpitch)):
             out["reason"] = "参数非法（dt/droll/dpitch 非有限或超界）"
             return out
-        factor = min(max(factor if math.isfinite(factor) else 1.0, 0.0), 1.0)
-        # 服务端兜底限速：|droll|/|dpitch| ≤ RCM_ANG_VEL×dt
-        step_max = RCM_ANG_VEL * dt
-        droll = min(max(droll, -step_max), step_max)
-        dpitch = min(max(dpitch, -step_max), step_max)
+        if not math.isfinite(factor):
+            out["reason"] = "速度档必须是有限数"
+            return out
+        if self.mode == "sim":
+            self._sync_rcm_sim_limits()
+        step_max = RCM_ANG_VEL * dt * min(max(factor, 0.0), 1.0)
+        # Normalize before computing the norm so huge finite inputs keep direction.
+        peak = max(abs(droll), abs(dpitch))
+        if peak:
+            x, y = droll / peak, dpitch / peak
+            magnitude = min(peak, step_max / math.hypot(x, y))
+            droll, dpitch = x * magnitude, y * magnitude
         if abs(droll) < 1e-12 and abs(dpitch) < 1e-12:
             out["ok"] = True          # 回中零帧：目标不动，无需求解
             return out
 
         fb = self.arm.get_feedback()
+        fresh = getattr(self.arm, "fresh_positions", None)
+        if fresh is not None:
+            positions = fresh(ARM_IDS)
+            if len(positions) != len(ARM_IDS):
+                out["reason"] = "关节反馈过期或驱动状态异常，本帧逆解跳过"
+                return out
+            fb = {mid: dict(fb.get(mid) or {}, position_rad=pos) for mid, pos in positions.items()}
         q = {}
         for mid in ARM_IDS:
             m = (fb.get(mid) or {}).get("position_rad")
@@ -3414,7 +3345,7 @@ class ArmWebManager:
     def _grab_fail(kind: str, reason: str) -> dict:
         """统一的「未开始」返回 —— 字段必须与 `GraspRunner` 的成功结果一致"""
         return {"ok": False, "reason": reason, "rounds": 0, "err_px": None,
-                "converged": False, "descended_m": 0.0, "closed": False,
+                "converged": False, "descended_m": 0.0, "closed": False, "close_commanded": False,
                 "travel": {}, "jac": None, "log": [], "ms": 0, "cam": kind}
 
     async def grab(self, cam="wrist", preset=None, hsv=None, min_area=None,
@@ -3458,13 +3389,15 @@ class ArmWebManager:
             return self._grab_fail(kind, "机械臂未使能 —— 视觉伺服会真的动，请先「使能」")
         if self._grab_busy:
             return self._grab_fail(kind, "已有一次视觉抓取在进行（互斥），请等它结束或按急停")
+        arm, stop = self.arm, self._grab_stop
         # 运动权限：示教录制 / 回放期间不许起抓取（两股指令抢同一批关节）。
         # 柔顺 / 笛卡尔 / RCM 会被无扰动退出并接管位置控制（否则 set_joint 在
         # kp=0 下是静默假动作）。
         _reason = await self._take_motion("grab", "视觉抓取")
         if _reason:
             return self._grab_fail(kind, _reason)
-        if self._grab_busy or self._motion_owner() != "idle" or not self.enabled:
+        if (self._grab_busy or self._motion_owner() != "idle" or not self.enabled
+                or arm is not self.arm or stop is not self._grab_stop):
             return self._grab_fail(kind, "[MOTION_BUSY] 运动状态已改变，拒绝抓取")
         if not VISION_CV2_AVAILABLE:
             return self._grab_fail(kind, "未安装 opencv-python/numpy，无法做视觉")
@@ -3494,8 +3427,22 @@ class ArmWebManager:
 
         # ---- 互斥 + 中止标志 ----
         self._grab_busy = True
+
+        def cancelled():
+            return stop.is_set() or arm is not self.arm or stop is not self._grab_stop
+
+        async def set_joint(mid, pos):
+            if cancelled():
+                raise RuntimeError("抓取会话已取消")
+            await self.set_target(mid, pos, owner="grab")
+
+        async def close_gripper():
+            if cancelled():
+                raise RuntimeError("抓取会话已取消")
+            await self._close_gripper()
+
         try:
-            self._grab_stop.clear()   # 本次抓取自己的中止标志（上一次的遗留不算）
+            stop.clear()
             await self.log("info", "视觉抓取开始（{}）：目标色={} 最小面积={} 对准点={} "
                                    "下降={}m 合爪={}".format(
                                        src_desc, preset, min_area,
@@ -3503,12 +3450,12 @@ class ArmWebManager:
                                        else "({:.0f},{:.0f})".format(tx, ty),
                                        descend_m, close))
             runner = GraspRunner(
-                arm=self.arm,
+                arm=arm,
                 pixel_source=src,
-                set_joint=lambda mid, pos: self.set_target(mid, pos, owner="grab"),
+                set_joint=set_joint,
                 log=self.log,
-                abort=self._grab_stop.is_set,
-                close_gripper=(self._close_gripper if close else None),
+                abort=cancelled,
+                close_gripper=(close_gripper if close else None),
                 solver=solver,
                 sign=mp.get("sign"),
                 m0=mp.get("m0"),
@@ -3518,20 +3465,22 @@ class ArmWebManager:
                     rng, min_area=min_area, morph_ksize=morph,
                     aim=(None if (tx is None or ty is None) else (tx, ty)),
                     descend_m=float(descend_m), close=bool(close))
-                if not res.get("ok") and self.enabled:
+                if not res.get("ok") and arm is self.arm and stop is self._grab_stop and self.enabled:
                     await self.freeze()
             except Exception as exc:  # noqa: BLE001
                 # 异常一律「冻结目标」而不是继续跑：位置模式下冻结 = 立刻停住
-                await self.log("error", "视觉抓取异常，已冻结目标：{}: {}".format(
+                await self.log("error", "视觉抓取异常：{}: {}".format(
                     type(exc).__name__, exc))
                 try:
-                    await self.freeze()
+                    if arm is self.arm and stop is self._grab_stop and self.enabled:
+                        await self.freeze()
                 except Exception:  # noqa: BLE001
                     pass
                 res = self._grab_fail(kind, "伺服异常：{}: {}".format(
                     type(exc).__name__, exc))
         finally:
-            self._grab_busy = False
+            if stop is self._grab_stop:
+                self._grab_busy = False
 
         res["cam"] = kind
         await self.log("info" if res.get("ok") else "warn",
@@ -3704,6 +3653,10 @@ class ArmWebManager:
             await self.log("warn", "[MOTION_BUSY] 已有回放请求在预检")
             return
         async with self._replay_admission:
+            if self._replay_thread is not None:
+                await self.log("warn", "[MOTION_BUSY] 回放尚未结束")
+                return
+            self._replay_stop.clear()
             await self._start_replay(filename, speed, loop)
 
     async def _start_replay(self, filename, speed, loop):
@@ -3714,14 +3667,23 @@ class ArmWebManager:
         if not path.exists():
             await self.log("error", "轨迹文件不存在：{}".format(filename))
             return
+        arm = self.arm
+
+        def current_limits():
+            return tuple((lim.pos_min, lim.pos_max, lim.max_vel) for lim in arm.limiter.limits.values())
+
+        limits_at_check = current_limits()
         try:
             from arm_control.teaching import DragTeacher
             traj = await asyncio.to_thread(DragTeacher.load, str(path))
-            arm = self.arm
+            if self._replay_stop.is_set() or arm is not self.arm or not self._require_enabled():
+                return
             ids, dense = await asyncio.to_thread(prepare_replay, arm, traj, speed=speed, loop=loop,
                                                  mapping=self._mapping)
         except Exception as exc:  # noqa: BLE001
             await self.log("error", "回放预检拒绝：{}".format(exc))
+            return
+        if self._replay_stop.is_set():
             return
         if arm is not self.arm or not self._require_enabled():
             await self.log("error", "[TRAJ_FEEDBACK] 回放对象或使能状态已改变")
@@ -3744,10 +3706,12 @@ class ArmWebManager:
             if self._compliant:      # 退出失败（无反馈）→ 不回放，避免假动作
                 return
 
-        await self.stop_replay()
-        if self._motion_owner() != "idle" or arm is not self.arm or not self._require_enabled():
+        if (self._replay_stop.is_set() or self._motion_owner() != "idle"
+                or arm is not self.arm or not self._require_enabled()):
             return
-        self._replay_stop.clear()
+        if current_limits() != limits_at_check:
+            await self.log("warn", "[TRAJ_LIMIT] 预检期间活动窗口已改变，请重新发起回放")
+            return
         self._replay_thread = threading.Thread(
             target=self._replay_worker,
             args=(arm, ids, dense, speed, loop, self._replay_stop),
@@ -3765,6 +3729,8 @@ class ArmWebManager:
            也不会猛冲。这与 `DragTeacher.replay()` 的策略一致，但额外支持
            从网页侧随时中止（stop Event）。
         """
+        started = settled = False
+        tag = "stop"
         try:
             if arm is not self.arm or not arm.is_running or stop.is_set():
                 return
@@ -3789,6 +3755,7 @@ class ArmWebManager:
                 print("[TRAJ_START] 预检后起始姿态改变，拒绝回放")
                 return
             snap = []
+            started = True
             for mid in ids:
                 _k, _d = _replay_gains(mid, self._kp, self._kd)
                 cur = float(positions[mid])
@@ -3800,6 +3767,12 @@ class ArmWebManager:
             print("[回放] 起播对齐（无扰动）: " + " | ".join(snap))
             if stop.wait(0.3):
                 return
+            if fresh:
+                positions = fresh(ids)
+                if any(mid not in positions or abs(positions[mid] - q) > .02
+                       for mid, q in zip(ids, dense[0][1], strict=True)):
+                    print("[TRAJ_START] 起播等待期间实测姿态改变，拒绝回放")
+                    return
 
             for _ in range(max(1, loop)):
                 t_prev = 0.0
@@ -3813,23 +3786,59 @@ class ArmWebManager:
                     if dt > 0:
                         if stop.wait(dt):
                             return
+                    if not arm.is_running or arm is not self.arm or stop.is_set():
+                        return
                     if fresh and len(fresh(ids)) != len(ids):
                         arm.emergency_stop(verbose=False)
                         return
                     for i, mid in enumerate(ids):
                         arm.set_target(mid, q[i])
                     self._replay_bb_append(t, ids, q)
+            # The control loop can still be chasing the last target after the
+            # producer has sent its last frame. Retain motion ownership here.
+            deadline = time.monotonic() + 5.0
+            within_since = None
+            while arm is self.arm and arm.is_running and not stop.is_set():
+                now = time.monotonic()
+                if now >= deadline:
+                    tag = "settle_timeout"
+                    print("[回放] 未确认末帧到位，撤回未完成目标")
+                    break
+                samples = arm.fresh_motion_feedback(ids)
+                arrived = all(
+                    mid in samples
+                    and (p := samples[mid][0].get("position_rad")) is not None
+                    and math.isfinite(p)
+                    and abs(p - target) <= .02
+                    and (v := samples[mid][0].get("velocity_rad_s")) is not None
+                    and math.isfinite(v) and abs(v) <= .05
+                    for mid, target in zip(ids, dense[-1][1], strict=True)
+                )
+                if arrived:
+                    if within_since is None:
+                        within_since = {mid: samples[mid][1] for mid in ids}
+                    if all(samples[mid][1] - within_since[mid] >= .15 for mid in ids):
+                        tag, settled = "settled", True
+                        break
+                else:
+                    within_since = None
+                stop.wait(.02)
         except Exception as exc:  # noqa: BLE001
             print("[回放] 异常：{}: {}".format(type(exc).__name__, exc))
         finally:
-            self._replay_thread = None
-            self._replay_bb_dump("stop")
+            try:
+                if (started and not settled and arm is self.arm and arm.is_running
+                        and not arm.hold_measured_positions(ids)):
+                    arm.emergency_stop(verbose=False)
+                self._replay_bb_dump(tag)
+            finally:
+                self._replay_thread = None
 
     async def stop_replay(self):
-        if self._replay_thread is None:
-            return
         self._replay_stop.set()
         th = self._replay_thread
+        if th is None:
+            return
         if th.is_alive():
             await asyncio.to_thread(th.join, 2.0)
         if th.is_alive():
@@ -3837,8 +3846,7 @@ class ArmWebManager:
             return
         if self._replay_thread is th:
             self._replay_thread = None
-        await self.freeze()
-        await self.log("info", "回放已停止")
+        await self.log("info", "回放已结束发送；停止位置须以实测反馈为准")
 
     # ------------------------------------------------------------ 运动轨迹规划
     def _plan_snapshot(self) -> dict:
@@ -3952,9 +3960,21 @@ class ArmWebManager:
                        speed: float = 1.0, loop: int = 1,
                        accel: float = 0.0, jerk: float = 0.0):
         """规划并**立即回放执行**（先生成保存，再走既有回放链）。"""
+        if self._replay_admission.locked():
+            await self.log("warn", "[MOTION_BUSY] 已有回放请求在预检")
+            return
+        async with self._replay_admission:
+            if self._replay_thread is not None:
+                await self.log("warn", "[MOTION_BUSY] 回放尚未结束")
+                return
+            self._replay_stop.clear()
+            await self._plan_run(cruise, smooth, speed, loop, accel, jerk)
+
+    async def _plan_run(self, cruise, smooth, speed, loop, accel, jerk):
         if not self._require_enabled():
             await self.log("warn", "未使能，无法执行规划轨迹")
             return
+        arm = self.arm
         try:
             traj = self._build_plan_traj(cruise, smooth, "轨迹规划（执行）", accel, jerk)
             path = await asyncio.to_thread(self._save_plan_traj, traj)
@@ -3967,7 +3987,8 @@ class ArmWebManager:
             return
         await self.broadcast({"type": "traj_list", "files": self.list_traj()})
         # 复用既有回放链（含限幅器限速、柔顺模式自动退出、可中途停止）
-        await self.replay(os.path.basename(path), speed, loop)
+        if not self._replay_stop.is_set() and arm is self.arm and self.enabled:
+            await self._start_replay(os.path.basename(path), speed, loop)
 
     # ------------------------------------------------------------ 状态流
     def _update_loop_hz(self):
@@ -4048,7 +4069,13 @@ class ArmWebManager:
         elif mtype == "estop":
             await self.estop()
         elif mtype == "set_target":
-            await self.set_target(msg.get("id"), msg.get("pos", 0.0))
+            mid, pos = msg.get("id"), msg.get("pos")
+            if type(mid) is not int or type(pos) not in (int, float) or not math.isfinite(pos):
+                await self.log("warn", "关节目标无效：必须提供整数关节 ID 和有限目标角度")
+                return
+            await self.set_target(mid, pos)
+        elif mtype == "set_target_batch":
+            return self.set_target_batch(msg.get("targets"))
         elif mtype == "jog":
             await self.jog(msg.get("id"), msg.get("delta", 0.0))
         elif mtype == "home":
@@ -4669,6 +4696,14 @@ async def video_mjpeg(cam: str = "wrist"):
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     manager.clients.add(ws)
+    replay_request = None
+
+    async def dispatch(msg):
+        try:
+            return await manager.handle_message(msg)
+        except Exception as exc:  # noqa: BLE001
+            await manager.log("error", f"处理 {msg.get('type')} 失败：{type(exc).__name__}: {exc}")
+
     try:
         # 首帧状态：序列化失败**不能**让连接立刻断掉（前端会陷入 2s 重连死循环），
         # 只跳过这一帧，后续 stream_loop 的推送仍会把界面救回来。
@@ -4687,11 +4722,22 @@ async def websocket_endpoint(ws: WebSocket):
             except json.JSONDecodeError:
                 await manager.log("error", "无效的 JSON 消息")
                 continue
-            try:
-                await manager.handle_message(msg)
-            except Exception as exc:  # noqa: BLE001
-                await manager.log("error", "处理 {} 失败：{}: {}".format(
-                    msg.get("type"), type(exc).__name__, exc))
+            if not isinstance(msg, dict):
+                await manager.log("error", "控制消息必须是 JSON 对象")
+                continue
+            if msg.get("type") in {"replay", "plan_run"}:
+                if replay_request is not None and not replay_request.done():
+                    await manager.log("warn", "[MOTION_BUSY] 已有回放请求在预检")
+                else:
+                    # Keep receiving stop/estop from this same socket while
+                    # admission waits for the offline preflight.
+                    replay_request = asyncio.create_task(dispatch(msg))
+                    await asyncio.sleep(0)
+                continue
+            result = await dispatch(msg)
+            if msg.get("type") == "set_target_batch":
+                await ws.send_json({"type": "target_batch_result", "request_id": msg.get("request_id"),
+                                    **(result or {"accepted": False, "code": "COMMAND_ERROR"})})
             if (msg.get("type") in ("set_cart_mode", "set_rcm_mode")
                     and type(msg.get("request_id")) is int):
                 # Reply only to the requesting browser; periodic state snapshots
@@ -4716,6 +4762,10 @@ async def websocket_endpoint(ws: WebSocket):
                 pass
     finally:
         manager.clients.discard(ws)
+        if replay_request is not None and not replay_request.done():
+            replay_request.cancel()
+            with suppress(asyncio.CancelledError):
+                await replay_request
 
 
 def main() -> None:

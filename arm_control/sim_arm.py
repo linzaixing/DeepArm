@@ -86,6 +86,7 @@ class SimArm:
         self._simulation_time = 0.0
 
         self._lock = threading.Lock()
+        self._hold_epoch = 0
         self._targets = {}
         self._gains = {}
 
@@ -99,6 +100,7 @@ class SimArm:
         self._issues = {}
         self._errors = []
         self._enabled = False
+        self._enabled_ids = set()
 
         self._thread = None
         self._running = False
@@ -134,6 +136,30 @@ class SimArm:
             return {mid: (dict(self._feedback.get(mid) or {}), self._feedback_times.get(mid),
                           self._targets.get(mid), list(self._issues.get(mid, []))) for mid in ids}
 
+    def fresh_motion_feedback(self, ids, max_age=0.25):
+        with self._lock:
+            now = self.feedback_clock()
+            return {mid: (self._feedback[mid], self._feedback_times[mid][1]) for mid in ids
+                    if mid in self._feedback and mid in self._enabled_ids and not self._issues.get(mid)
+                    and now - self._feedback_times.get(mid, (0., -math.inf))[1] <= max_age}
+
+    def hold_measured_positions(self, ids):
+        """Replace an active move with its measured position and reset the limiter."""
+        with self._lock:
+            positions = {}
+            for mid in ids:
+                limit = self.limiter.limit_of(mid)
+                pos = self._q.get(mid, math.nan)
+                if (not self._running or mid not in self._enabled_ids
+                        or not math.isfinite(pos) or not limit.pos_min <= pos <= limit.pos_max):
+                    return False
+                positions[mid] = pos
+            self._targets.update(positions)
+            for mid, pos in positions.items():
+                self.limiter.commit(mid, pos)
+            self._hold_epoch += 1
+            return True
+
     def submit_position_targets(self, targets, max_feedback_age_s):
         """Validate and enqueue the entire simulated position batch under one lock."""
         with self._lock:
@@ -141,8 +167,9 @@ class SimArm:
                 return "NOT_ENABLED", None
             now = self.feedback_clock()
             for mid, value in targets.items():
-                limit = self.limiter.limit_of(mid)
-                if not limit.pos_min <= value <= limit.pos_max:
+                if mid not in self._enabled_ids:
+                    return "JOINT_NOT_ENABLED", mid
+                if not self.position_target_within_limits(mid, value):
                     return "JOINT_LIMIT", mid
                 stamp = self._feedback_times.get(mid)
                 feedback = self._feedback.get(mid) or {}
@@ -151,6 +178,10 @@ class SimArm:
                     return "FEEDBACK_UNAVAILABLE", mid
             self._targets.update(targets)
             return "ACCEPTED", None
+
+    def position_target_within_limits(self, mid, value):
+        limit = self.limiter.limit_of(mid)
+        return limit.pos_min <= value <= limit.pos_max
 
     def get_errors(self, clear: bool = False) -> list:
         with self._lock:
@@ -244,6 +275,7 @@ class SimArm:
             self._feedback.clear()
             self._feedback_times.clear()
             self._issues.clear()
+            self._enabled_ids = set(ids)
         self.limiter.reset()
         for m in ids:
             self.limiter.commit(m, pos[m])
@@ -261,6 +293,7 @@ class SimArm:
         with self._lock:
             self._targets.clear()
             self._gains.clear()
+            self._enabled_ids.clear()
         self.limiter.reset()
         self._enabled = False
         if verbose:
@@ -270,6 +303,7 @@ class SimArm:
         self.stop_loop()
         self._enabled = False
         with self._lock:
+            self._enabled_ids.clear()
             for m in self.ids:
                 self._qd[m] = 0.0
                 self._tau[m] = 0.0
@@ -341,7 +375,9 @@ class SimArm:
 
     def _step(self, dt: float):
         with self._lock:
-            references = self._position_references(dict(self._targets), dt)
+            hold_epoch = self._hold_epoch
+            references = self._position_references(
+                {mid: target for mid, target in self._targets.items() if mid in self._enabled_ids}, dt)
             gains = dict(self._gains)
             fb_snapshot = dict(self._feedback)
 
@@ -390,6 +426,8 @@ class SimArm:
             commands[mid] = cmd
 
         with self._lock:
+            if hold_epoch != self._hold_epoch:
+                return
             self._integrate_batch(commands, dt)
             for mid, cmd in commands.items():
                 self.limiter.commit(mid, cmd["pos"])

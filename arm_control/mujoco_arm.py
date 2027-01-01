@@ -140,21 +140,26 @@ class MujocoArm(SimArm):
             self.preset(limit.mid, min(limit.pos_max, max(limit.pos_min, offset)))
 
     def set_joint_window(self, mid, lo, hi):
-        """Keep the adjustable web window and model stop in the same coordinates."""
-        joint, physical_lo, physical_hi = self._joint_ranges[mid]
-        lo, hi = max(lo, physical_lo), min(hi, physical_hi)
-        if not lo < hi:
-            return False
+        return self.set_joint_windows({mid: (lo, hi)})
+
+    def set_joint_windows(self, windows):
+        """Validate the complete change before updating control and model stops."""
         with self._lock:
-            limit = self.limiter.limit_of(mid)
-            if not limit.relative_window:
-                return False
-            limit.pos_min, limit.pos_max = lo, hi
-            _, _, scale, offset = self._channels[mid]
-            self.model.jnt_range[joint] = sorted((scale * (lo - offset), scale * (hi - offset)))
-            last = self.limiter.last_command(mid)
-            if last is not None and not lo <= last <= hi:
-                self.limiter.commit(mid, min(hi, max(lo, self._q[mid])))
+            batch = []
+            for mid, (lo, hi) in windows.items():
+                joint, physical_lo, physical_hi = self._joint_ranges[mid]
+                lo, hi = max(lo, physical_lo), min(hi, physical_hi)
+                limit = self.limiter.limit_of(mid)
+                if not (limit.relative_window and lo < hi):
+                    return False
+                batch.append((mid, joint, limit, lo, hi))
+            for mid, joint, limit, lo, hi in batch:
+                limit.pos_min, limit.pos_max = lo, hi
+                _, _, scale, offset = self._channels[mid]
+                self.model.jnt_range[joint] = sorted((scale * (lo - offset), scale * (hi - offset)))
+                last = self.limiter.last_command(mid)
+                if last is not None and not lo <= last <= hi:
+                    self.limiter.commit(mid, min(hi, max(lo, self._q[mid])))
         return True
 
     def _position_references(self, targets, dt):

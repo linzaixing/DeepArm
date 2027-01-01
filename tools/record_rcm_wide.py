@@ -359,7 +359,7 @@ def replay(output, half_height=False):
     return arm, pivot, frames, metrics
 
 
-def render(arm, pivot, frames, stats, output, half_height=False):
+def render(arm, pivot, frames, stats, output, half_height=False, *, concept=False):
     m, d = arm.model, mj.MjData(arm.model)
     camera, options = arm.camera_view()
     camera.lookat[:] = [0, 0, .435]
@@ -372,6 +372,10 @@ def render(arm, pivot, frames, stats, output, half_height=False):
     zoom.lookat[:] = pivot
     zoom.distance = .55
     zoom.azimuth, zoom.elevation = 140., -15.
+    if concept:
+        camera.lookat[:] = [0.07, pivot[1], .28]
+        camera.distance = .75
+        zoom.distance = .39
     joint_data = np.degrees([f[1][:5] for f in frames])
     lo, hi = joint_data.min(axis=0), joint_data.max(axis=0)
 
@@ -388,7 +392,8 @@ def render(arm, pivot, frames, stats, output, half_height=False):
              "ffmpeg", "-hide_banner", "-loglevel", "error", "-n", "-f", "rawvideo", "-pix_fmt", "rgb24",
              "-s", "1280x720", "-r", "25", "-i", "-", "-c:v", "libx264", "-preset", "fast", "-threads", "2",
              "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-             str(output / ("DeepArm-RCM-Half-Height-MuJoCo.mp4" if half_height else "DeepArm-RCM-Wide-MuJoCo.mp4")),
+             str(output / ("RCM-180-Gimbal-Concept.mp4" if concept else
+                           "DeepArm-RCM-Half-Height-MuJoCo.mp4" if half_height else "DeepArm-RCM-Wide-MuJoCo.mp4")),
          ], stdin=subprocess.PIPE) as proc:
         for i in range(0, len(frames), 12):  # 100 Hz observed -> 25 fps playback at 3x.
             t, q, _p, drift, angle, label, _contact = frames[i]
@@ -400,7 +405,8 @@ def render(arm, pivot, frames, stats, output, half_height=False):
             canvas[123:643, 44:744] = picture(scene, camera, .012)
             canvas[121:406, 779:1249] = picture(inset, zoom, .006)
             text(canvas, "DEEPARM  /  MUJOCO MOTION VERIFICATION", 31, 30, .52, MEASURED)
-            text(canvas, "Half-height fixed-tip rotation" if half_height else "Wide fixed-tip rotation",
+            text(canvas, "Three-axis wrist concept" if concept else
+                 "Half-height fixed-tip rotation" if half_height else "Wide fixed-tip rotation",
                  29, 77, 1.14, TEXT, 2)
             text(canvas, label, 783, 45, .74, MARK, 2)
             text(canvas, f"t = {t:.2f}s  /  3x playback", 783, 72, .55, MUTED)
@@ -409,7 +415,7 @@ def render(arm, pivot, frames, stats, output, half_height=False):
             text(canvas, f"Tip offset  {drift:.2f} mm", 796, 435, .65, MARK, 2)
             text(canvas, f"{'Attitude arc' if label.startswith('FIVE') else 'Axis sweep'}  {angle:+.1f} deg",
                  1027, 435, .54, MEASURED, 1)
-            labels = ("Base", "Shoulder", "Elbow", "Wrist roll", "Wrist pitch")
+            labels = ("Ring Z", "Ring Y", "Ring X") if concept else ("Base", "Shoulder", "Elbow", "Wrist roll", "Wrist pitch")
             for j, joint in enumerate(labels):
                 y = 477 + 34 * j
                 x = 906 + round(210 * (joint_data[i, j] - lo[j]) / (hi[j] - lo[j]))
@@ -419,7 +425,8 @@ def render(arm, pivot, frames, stats, output, half_height=False):
                 text(canvas, f"{joint_data[i, j]:+6.1f} deg", 1132, y + 5, .45)
             cv2.rectangle(canvas, (30, 683), (1249, 689), CARD, -1)
             cv2.rectangle(canvas, (30, 683), (30 + round(1219 * t / stats["simulation_s"]), 689), MEASURED, -1)
-            text(canvas, "Actual physics states   /   planned path within existing joint limits   /   unloaded arm",
+            text(canvas, "Independent gimbal on fixed test fixture  /  notion only, not stock DeepArm" if concept else
+                 "Actual physics states   /   planned path within existing joint limits   /   unloaded arm",
                  31, 709, .49, MUTED)
             proc.stdin.write(canvas.tobytes())
         proc.stdin.close()

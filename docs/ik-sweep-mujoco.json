@@ -1,0 +1,919 @@
+{
+  "coordinate_frame": "base_link",
+  "tcp": "tool_tcp",
+  "grid_per_joint": 9,
+  "default_cartesian_box_m": {
+    "r_min": 0.0,
+    "r_max": 0.7,
+    "z_min": -0.21,
+    "z_max": 0.82
+  },
+  "web_window_rad": 0.6,
+  "max_seconds_per_sweep": 8,
+  "web_speed_factor": 0.5,
+  "static": {
+    "web_default": {
+      "joint_limits_rad": {
+        "1": [
+          -0.6,
+          0.6
+        ],
+        "2": [
+          -0.6,
+          0.6
+        ],
+        "3": [
+          -0.6,
+          0.6
+        ],
+        "4": [
+          -0.6,
+          0.6
+        ],
+        "5": [
+          -0.6,
+          0.6
+        ]
+      },
+      "reach": {
+        "joint_limits": {
+          "samples": 59049,
+          "bounds": {
+            "xyz_min_m": [
+              -0.166044,
+              -0.270969,
+              0.194833
+            ],
+            "xyz_max_m": [
+              0.164777,
+              0.21899,
+              0.56867
+            ],
+            "radius_min_m": 0.001033,
+            "radius_max_m": 0.270971
+          }
+        },
+        "inside_cartesian_box": {
+          "samples": 59049,
+          "bounds": {
+            "xyz_min_m": [
+              -0.166044,
+              -0.270969,
+              0.194833
+            ],
+            "xyz_max_m": [
+              0.164777,
+              0.21899,
+              0.56867
+            ],
+            "radius_min_m": 0.001033,
+            "radius_max_m": 0.270971
+          }
+        },
+        "no_model_contact": {
+          "samples": 59032,
+          "bounds": {
+            "xyz_min_m": [
+              -0.166044,
+              -0.270969,
+              0.194833
+            ],
+            "xyz_max_m": [
+              0.164777,
+              0.21899,
+              0.56867
+            ],
+            "radius_min_m": 0.001033,
+            "radius_max_m": 0.270971
+          }
+        },
+        "no_model_contact_inside_cartesian_box": {
+          "samples": 59032,
+          "bounds": {
+            "xyz_min_m": [
+              -0.166044,
+              -0.270969,
+              0.194833
+            ],
+            "xyz_max_m": [
+              0.164777,
+              0.21899,
+              0.56867
+            ],
+            "radius_min_m": 0.001033,
+            "radius_max_m": 0.270971
+          }
+        }
+      }
+    },
+    "project_soft_limits": {
+      "joint_limits_rad": {
+        "1": [
+          -3.04,
+          1.7
+        ],
+        "2": [
+          -2.05,
+          0.7
+        ],
+        "3": [
+          -0.4,
+          1.9
+        ],
+        "4": [
+          -1.3,
+          2.3
+        ],
+        "5": [
+          -1.2,
+          1.2
+        ]
+      },
+      "reach": {
+        "joint_limits": {
+          "samples": 59049,
+          "bounds": {
+            "xyz_min_m": [
+              -0.541628,
+              -0.555511,
+              -0.123865
+            ],
+            "xyz_max_m": [
+              0.553832,
+              0.55475,
+              0.694742
+            ],
+            "radius_min_m": 0.001734,
+            "radius_max_m": 0.556316
+          }
+        },
+        "inside_cartesian_box": {
+          "samples": 59049,
+          "bounds": {
+            "xyz_min_m": [
+              -0.541628,
+              -0.555511,
+              -0.123865
+            ],
+            "xyz_max_m": [
+              0.553832,
+              0.55475,
+              0.694742
+            ],
+            "radius_min_m": 0.001734,
+            "radius_max_m": 0.556316
+          }
+        },
+        "no_model_contact": {
+          "samples": 46330,
+          "bounds": {
+            "xyz_min_m": [
+              -0.541628,
+              -0.554751,
+              0.019712
+            ],
+            "xyz_max_m": [
+              0.553832,
+              0.554678,
+              0.694742
+            ],
+            "radius_min_m": 0.001734,
+            "radius_max_m": 0.555154
+          }
+        },
+        "no_model_contact_inside_cartesian_box": {
+          "samples": 46330,
+          "bounds": {
+            "xyz_min_m": [
+              -0.541628,
+              -0.554751,
+              0.019712
+            ],
+            "xyz_max_m": [
+              0.553832,
+              0.554678,
+              0.694742
+            ],
+            "radius_min_m": 0.001734,
+            "radius_max_m": 0.555154
+          }
+        }
+      }
+    }
+  },
+  "dynamic": {
+    "sweeps": [
+      {
+        "start_q_rad": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          -0.001,
+          -0.09391400000000001,
+          0.41337700000000005
+        ],
+        "direction": "outward",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            -0.003857,
+            -0.258429,
+            0.408741
+          ],
+          "xyz_max_m": [
+            -0.001,
+            -0.093914,
+            0.449537
+          ],
+          "radius_min_m": 0.093919,
+          "radius_max_m": 0.258445
+        },
+        "sampled_states": 411,
+        "direction_cosine_median": 0.990232,
+        "opposite_direction_frames": 8,
+        "frames_with_1mm_travel": 44,
+        "max_orientation_change_deg": 9.0242,
+        "peak_from_start_m": 0.166102
+      },
+      {
+        "start_q_rad": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          -0.001,
+          -0.09391400000000001,
+          0.41337700000000005
+        ],
+        "direction": "inward",
+        "mode_entered": true,
+        "stop": "time_budget",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            -0.001203,
+            -0.093914,
+            0.403775
+          ],
+          "xyz_max_m": [
+            0.003054,
+            0.059248,
+            0.413648
+          ],
+          "radius_min_m": 0.001031,
+          "radius_max_m": 0.093919
+        },
+        "sampled_states": 801,
+        "direction_cosine_median": 0.809898,
+        "opposite_direction_frames": 46,
+        "frames_with_1mm_travel": 155,
+        "max_orientation_change_deg": 14.5774,
+        "peak_from_start_m": 0.153183
+      },
+      {
+        "start_q_rad": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          -0.001,
+          -0.09391400000000001,
+          0.41337700000000005
+        ],
+        "direction": "left",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            -0.054004,
+            -0.093914,
+            0.413296
+          ],
+          "xyz_max_m": [
+            -0.001,
+            -0.076845,
+            0.413409
+          ],
+          "radius_min_m": 0.093797,
+          "radius_max_m": 0.094042
+        },
+        "sampled_states": 306,
+        "direction_cosine_median": 0.999926,
+        "opposite_direction_frames": 0,
+        "frames_with_1mm_travel": 30,
+        "max_orientation_change_deg": 34.4822,
+        "peak_from_start_m": 0.055679
+      },
+      {
+        "start_q_rad": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          -0.001,
+          -0.09391400000000001,
+          0.41337700000000005
+        ],
+        "direction": "right",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            -0.001,
+            -0.093934,
+            0.413296
+          ],
+          "xyz_max_m": [
+            0.052421,
+            -0.07809,
+            0.413408
+          ],
+          "radius_min_m": 0.093919,
+          "radius_max_m": 0.094069
+        },
+        "sampled_states": 306,
+        "direction_cosine_median": 0.999953,
+        "opposite_direction_frames": 0,
+        "frames_with_1mm_travel": 30,
+        "max_orientation_change_deg": 34.4822,
+        "peak_from_start_m": 0.055715
+      },
+      {
+        "start_q_rad": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          -0.001,
+          -0.09391400000000001,
+          0.41337700000000005
+        ],
+        "direction": "up",
+        "mode_entered": true,
+        "stop": "time_budget",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            -0.001002,
+            -0.265221,
+            0.413377
+          ],
+          "xyz_max_m": [
+            -0.00097,
+            -0.090361,
+            0.553555
+          ],
+          "radius_min_m": 0.090367,
+          "radius_max_m": 0.265223
+        },
+        "sampled_states": 801,
+        "direction_cosine_median": -0.398546,
+        "opposite_direction_frames": 87,
+        "frames_with_1mm_travel": 120,
+        "max_orientation_change_deg": 34.4863,
+        "peak_from_start_m": 0.183015
+      },
+      {
+        "start_q_rad": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          -0.001,
+          -0.09391400000000001,
+          0.41337700000000005
+        ],
+        "direction": "down",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            -0.00106,
+            -0.153239,
+            0.215626
+          ],
+          "xyz_max_m": [
+            -0.000998,
+            -0.090957,
+            0.413377
+          ],
+          "radius_min_m": 0.090962,
+          "radius_max_m": 0.153242
+        },
+        "sampled_states": 521,
+        "direction_cosine_median": 0.842812,
+        "opposite_direction_frames": 0,
+        "frames_with_1mm_travel": 70,
+        "max_orientation_change_deg": 23.6234,
+        "peak_from_start_m": 0.206083
+      },
+      {
+        "start_q_rad": [
+          0.35,
+          -0.3,
+          0.3,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0581877778547438,
+          -0.1623224457193491,
+          0.44415602908006985
+        ],
+        "direction": "outward",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            0.058188,
+            -0.242831,
+            0.438442
+          ],
+          "xyz_max_m": [
+            0.087004,
+            -0.162322,
+            0.452726
+          ],
+          "radius_min_m": 0.172437,
+          "radius_max_m": 0.257947
+        },
+        "sampled_states": 306,
+        "direction_cosine_median": 0.957141,
+        "opposite_direction_frames": 5,
+        "frames_with_1mm_travel": 23,
+        "max_orientation_change_deg": 2.2485,
+        "peak_from_start_m": 0.085587
+      },
+      {
+        "start_q_rad": [
+          0.35,
+          -0.3,
+          0.3,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0581877778547438,
+          -0.1623224457193491,
+          0.44415602908006985
+        ],
+        "direction": "inward",
+        "mode_entered": true,
+        "stop": "time_budget",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            -0.027289,
+            -0.162322,
+            0.40736
+          ],
+          "xyz_max_m": [
+            0.058188,
+            0.074012,
+            0.44501
+          ],
+          "radius_min_m": 0.001004,
+          "radius_max_m": 0.172437
+        },
+        "sampled_states": 801,
+        "direction_cosine_median": 0.975045,
+        "opposite_direction_frames": 48,
+        "frames_with_1mm_travel": 159,
+        "max_orientation_change_deg": 12.6103,
+        "peak_from_start_m": 0.251486
+      },
+      {
+        "start_q_rad": [
+          0.35,
+          -0.3,
+          0.3,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0581877778547438,
+          -0.1623224457193491,
+          0.44415602908006985
+        ],
+        "direction": "left",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            -0.098569,
+            -0.172556,
+            0.443853
+          ],
+          "xyz_max_m": [
+            0.058188,
+            -0.141653,
+            0.444247
+          ],
+          "radius_min_m": 0.172315,
+          "radius_max_m": 0.172804
+        },
+        "sampled_states": 391,
+        "direction_cosine_median": 0.999935,
+        "opposite_direction_frames": 0,
+        "frames_with_1mm_travel": 47,
+        "max_orientation_change_deg": 54.5021,
+        "peak_from_start_m": 0.15811
+      },
+      {
+        "start_q_rad": [
+          0.35,
+          -0.3,
+          0.3,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0581877778547438,
+          -0.1623224457193491,
+          0.44415602908006985
+        ],
+        "direction": "right",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            0.058188,
+            -0.162322,
+            0.443852
+          ],
+          "xyz_max_m": [
+            0.096938,
+            -0.142755,
+            0.444239
+          ],
+          "radius_min_m": 0.17235,
+          "radius_max_m": 0.172817
+        },
+        "sampled_states": 216,
+        "direction_cosine_median": 0.999782,
+        "opposite_direction_frames": 0,
+        "frames_with_1mm_travel": 12,
+        "max_orientation_change_deg": 14.4017,
+        "peak_from_start_m": 0.04341
+      },
+      {
+        "start_q_rad": [
+          0.35,
+          -0.3,
+          0.3,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0581877778547438,
+          -0.1623224457193491,
+          0.44415602908006985
+        ],
+        "direction": "up",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            0.056537,
+            -0.249475,
+            0.444156
+          ],
+          "xyz_max_m": [
+            0.090011,
+            -0.157779,
+            0.517738
+          ],
+          "radius_min_m": 0.167603,
+          "radius_max_m": 0.265217
+        },
+        "sampled_states": 621,
+        "direction_cosine_median": -0.250202,
+        "opposite_direction_frames": 41,
+        "frames_with_1mm_travel": 65,
+        "max_orientation_change_deg": 34.4796,
+        "peak_from_start_m": 0.098698
+      },
+      {
+        "start_q_rad": [
+          0.35,
+          -0.3,
+          0.3,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0581877778547438,
+          -0.1623224457193491,
+          0.44415602908006985
+        ],
+        "direction": "down",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            0.051677,
+            -0.162702,
+            0.216629
+          ],
+          "xyz_max_m": [
+            0.058319,
+            -0.144515,
+            0.444156
+          ],
+          "radius_min_m": 0.153477,
+          "radius_max_m": 0.172838
+        },
+        "sampled_states": 491,
+        "direction_cosine_median": 0.998576,
+        "opposite_direction_frames": 0,
+        "frames_with_1mm_travel": 55,
+        "max_orientation_change_deg": 23.1554,
+        "peak_from_start_m": 0.228316
+      },
+      {
+        "start_q_rad": [
+          -0.35,
+          0.25,
+          0.35,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0057747643822916896,
+          0.01873635801734443,
+          0.49850038996521256
+        ],
+        "direction": "outward",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            -0.09313,
+            -0.243132,
+            0.428296
+          ],
+          "xyz_max_m": [
+            0.005775,
+            0.018736,
+            0.500096
+          ],
+          "radius_min_m": 0.001244,
+          "radius_max_m": 0.260299
+        },
+        "sampled_states": 446,
+        "direction_cosine_median": 0.992547,
+        "opposite_direction_frames": 5,
+        "frames_with_1mm_travel": 52,
+        "max_orientation_change_deg": 16.9148,
+        "peak_from_start_m": 0.288086
+      },
+      {
+        "start_q_rad": [
+          -0.35,
+          0.25,
+          0.35,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0057747643822916896,
+          0.01873635801734443,
+          0.49850038996521256
+        ],
+        "direction": "inward",
+        "mode_entered": true,
+        "stop": "time_budget",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            0.000945,
+            0.005202,
+            0.421594
+          ],
+          "xyz_max_m": [
+            0.03714,
+            0.089885,
+            0.498734
+          ],
+          "radius_min_m": 0.005287,
+          "radius_max_m": 0.097256
+        },
+        "sampled_states": 801,
+        "direction_cosine_median": 0.976593,
+        "opposite_direction_frames": 66,
+        "frames_with_1mm_travel": 157,
+        "max_orientation_change_deg": 9.0305,
+        "peak_from_start_m": 0.093086
+      },
+      {
+        "start_q_rad": [
+          -0.35,
+          0.25,
+          0.35,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0057747643822916896,
+          0.01873635801734443,
+          0.49850038996521256
+        ],
+        "direction": "left",
+        "mode_entered": true,
+        "stop": "singular",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            0.005775,
+            0.018736,
+            0.4985
+          ],
+          "xyz_max_m": [
+            0.005775,
+            0.018736,
+            0.4985
+          ],
+          "radius_min_m": 0.019606,
+          "radius_max_m": 0.019606
+        },
+        "sampled_states": 1,
+        "direction_cosine_median": null,
+        "opposite_direction_frames": 0,
+        "frames_with_1mm_travel": 0,
+        "max_orientation_change_deg": 0.0,
+        "peak_from_start_m": 0.0
+      },
+      {
+        "start_q_rad": [
+          -0.35,
+          0.25,
+          0.35,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0057747643822916896,
+          0.01873635801734443,
+          0.49850038996521256
+        ],
+        "direction": "right",
+        "mode_entered": true,
+        "stop": "singular",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            0.005775,
+            0.018736,
+            0.4985
+          ],
+          "xyz_max_m": [
+            0.005775,
+            0.018736,
+            0.4985
+          ],
+          "radius_min_m": 0.019606,
+          "radius_max_m": 0.019606
+        },
+        "sampled_states": 1,
+        "direction_cosine_median": null,
+        "opposite_direction_frames": 0,
+        "frames_with_1mm_travel": 0,
+        "max_orientation_change_deg": 0.0,
+        "peak_from_start_m": 0.0
+      },
+      {
+        "start_q_rad": [
+          -0.35,
+          0.25,
+          0.35,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0057747643822916896,
+          0.01873635801734443,
+          0.49850038996521256
+        ],
+        "direction": "up",
+        "mode_entered": true,
+        "stop": "time_budget",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            -0.091698,
+            -0.248868,
+            0.47756
+          ],
+          "xyz_max_m": [
+            0.00582,
+            0.018887,
+            0.555572
+          ],
+          "radius_min_m": 0.001047,
+          "radius_max_m": 0.265224
+        },
+        "sampled_states": 801,
+        "direction_cosine_median": -0.360999,
+        "opposite_direction_frames": 95,
+        "frames_with_1mm_travel": 135,
+        "max_orientation_change_deg": 68.8613,
+        "peak_from_start_m": 0.285571
+      },
+      {
+        "start_q_rad": [
+          -0.35,
+          0.25,
+          0.35,
+          0.0,
+          0.0
+        ],
+        "start_tcp_m": [
+          0.0057747643822916896,
+          0.01873635801734443,
+          0.49850038996521256
+        ],
+        "direction": "down",
+        "mode_entered": true,
+        "stop": "no_progress_1.5s",
+        "contact_pairs": [],
+        "tcp_bounds": {
+          "xyz_min_m": [
+            0.004517,
+            0.014861,
+            0.309662
+          ],
+          "xyz_max_m": [
+            0.006359,
+            0.020325,
+            0.4985
+          ],
+          "radius_min_m": 0.015536,
+          "radius_max_m": 0.021297
+        },
+        "sampled_states": 406,
+        "direction_cosine_median": 0.999803,
+        "opposite_direction_frames": 1,
+        "frames_with_1mm_travel": 44,
+        "max_orientation_change_deg": 11.1817,
+        "peak_from_start_m": 0.188882
+      }
+    ],
+    "tcp_bounds": {
+      "xyz_min_m": [
+        -0.098569,
+        -0.265221,
+        0.215626
+      ],
+      "xyz_max_m": [
+        0.096938,
+        0.089885,
+        0.555572
+      ],
+      "radius_min_m": 0.001004,
+      "radius_max_m": 0.265224
+    },
+    "moving_collision_mesh_aabb": {
+      "xyz_min_m": [
+        -0.276962,
+        -0.49829,
+        0.0785
+      ],
+      "xyz_max_m": [
+        0.275375,
+        0.296953,
+        0.692323
+      ],
+      "radius_max_m": 0.50074
+    }
+  }
+}

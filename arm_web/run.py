@@ -1471,19 +1471,6 @@ def selftest() -> int:
         # 预热逆解器：避免切换瞬间在事件循环里加载 URDF 把对齐窗口拖长
         out["solver"] = (m._cart_get_solver() is not None)
 
-        # ②h 进门前「先回软件零位」（2026-10-11）：仿真限幅器窗口（±0.6 虚拟单位）
-        #     到不了 home_motor 的真机读数目标，会 12s 超时打断既有用例 →
-        #     这里先测**早退路径**（映射缺 home_motor ⇒ 原位进门），再把该方法
-        #     打桩为直通；真机「限速回零 → 收敛 → 进门」链路由真机验证。
-        _orig_home_before = m._cart_home_before_entry
-        out["home_skip_no_field"] = (
-            await m._cart_home_before_entry({"sign": {1: 1.0}, "m0": {1: 0.0}}) == "")
-        out["home_skip_disabled"] = True
-        if m._mapping and (m._mapping.get("home_motor")):
-            async def _noop_home(_mp):
-                return ""
-            m._cart_home_before_entry = _noop_home
-
         # ③ 切换前人为把「目标 + 增量基准」挪偏 0.3 rad，验证切换会对齐实测位置
         _fb = m.arm.get_feedback()
         for _mid in (1, 3):
@@ -1747,8 +1734,6 @@ def selftest() -> int:
     check("① 无 sign/m0 映射时拒绝进入笛卡尔模式（保持关节模式）",
           _cp2["no_map_rejected"])
     check("门禁：未使能时拒绝进入笛卡尔模式", _cp2["disabled_rejected"])
-    check("②h 回零进门：映射缺 home_motor 时跳过回零（原位进门）",
-          _cp2["home_skip_no_field"])
     if _cp2["solver"]:
         _ti = _cp2["tick"]
         check("② 笛卡尔单帧逆解正常返回（ok 或奇异冻结，不抛异常）",

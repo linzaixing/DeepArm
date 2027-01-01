@@ -78,7 +78,9 @@ def _mat_to_wxyz(rot: np.ndarray) -> tuple[float, float, float, float]:
 
 def _wxyz_to_mat(quat: tuple[float, float, float, float]) -> np.ndarray:
     w, x, y, z = (float(v) for v in quat)
-    n = math.sqrt(w * w + x * x + y * y + z * z)
+    n = math.hypot(w, x, y, z)
+    if not math.isfinite(n) or n < 1e-12:
+        raise ValueError("Expected a finite nonzero pose quaternion")
     w, x, y, z = w / n, x / n, y / n, z / n
     return np.array([
         [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
@@ -376,7 +378,12 @@ class DeepArmEnvironmentBackend:
                 state = self.read_state()
                 seed = state.arms["arm"].joints
                 mat = np.eye(4, dtype=float)
-                mat[:3, :3] = _wxyz_to_mat(target.pose.quaternion)
+                try:
+                    mat[:3, :3] = _wxyz_to_mat(target.pose.quaternion)
+                except ValueError:
+                    return StepReceipt(accepted=False, state=state,
+                                       diagnostics={"reason": "INVALID_ORIENTATION"},
+                                       execution_outcome="none")
                 mat[:3, 3] = np.asarray(target.pose.position, dtype=float)
                 result = self.kinematics.solve_ik(np.degrees(seed), mat, orientation_weight=0.5,
                                                   position_tolerance=POSE_POSITION_TOL_M)
@@ -405,11 +412,16 @@ class DeepArmEnvironmentBackend:
         for cmd in commands:
             if set(cmd.arms) != {"arm"} or len(cmd.arms["arm"].joints) != 5:
                 raise ValueError("DeepArm preview expects 5 arm joint radians for 'arm'")
-            fk = self.capabilities.forward_kinematics(cmd.arms["arm"].joints)
+            target = cmd.arms["arm"]
+            pairs = [*zip(ARM_IDS, target.joints), (GRIPPER_ID, self._opening_to_gripper(target.gripper))]
+            for mid, angle in pairs:
+                if not self.sim.position_target_within_limits(mid, angle):
+                    raise ValueError(f"JOINT_LIMIT: ID{mid} target is outside its allowed interval")
+            fk = self.capabilities.forward_kinematics(target.joints)
             if not fk.get("ok"):
                 raise ValueError(str(fk))
             previews.append(fk)
-        return {"previews": previews}
+        return {"previews": previews, "interpretation": "Joint limits and endpoint FK only; no collision or path validation."}
 
     def _render_scene(self, state: EnvironmentState) -> np.ndarray:
         if self._render_mesh:
@@ -454,22 +466,21 @@ class DeepArmEnvironmentBackend:
         return canvas
 
     def capture(self, cameras: list[str] | None = None, *, high_resolution: bool = False) -> CapturedObservation:
-        state = self.read_state()
-        selected = ["front"] if cameras is None else list(cameras)
-        frames: dict[str, CameraFrame] = {}
-        if "front" in selected:
-            frames["front"] = CameraFrame(rgb=self._render_scene(state))
-        elif selected:
-            raise KeyError(f"Unknown camera(s): {selected}")
-        return CapturedObservation(
-            episode_id=self.episode_id,
-            state_version=state.state_version,
-            captured_at=time.time(),
-            state=state.model_dump(mode="json"),
-            cameras=frames,
-            terminated=self._ended,
-            truncated=False,
-        )
+        with self._lock:
+            state = self.read_state()
+            selected = ["front"] if cameras is None else list(cameras)
+            if set(selected) - {"front"}:
+                raise KeyError(f"Unknown camera(s): {selected}")
+            frames = {"front": CameraFrame(rgb=self._render_scene(state))} if selected else {}
+            return CapturedObservation(
+                episode_id=self.episode_id,
+                state_version=state.state_version,
+                captured_at=time.time(),
+                state=state.model_dump(mode="json"),
+                cameras=frames,
+                terminated=state.ended,
+                truncated=False,
+            )
 
     def finish(self, reason: str, status: str | None = None) -> dict[str, Any]:
         with self._lock:

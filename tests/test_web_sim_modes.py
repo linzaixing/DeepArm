@@ -43,7 +43,8 @@ class WebSimModesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report["ok"], report["reason"])
         self.assertTrue(report["converged"])
         self.assertAlmostEqual(report["descended_m"], .020, delta=.002)
-        self.assertTrue(report["closed"])
+        self.assertTrue(report["close_commanded"])
+        self.assertIsNone(report["closed"])
         for _ in range(50):
             if m.arm.read_positions()[6] > 1.55:
                 break
@@ -153,6 +154,27 @@ class WebSimModesTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RcmPhysicsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rcm_uses_active_window_and_zero_speed_never_changes_targets(self):
+        m = web.ArmWebManager()
+        factory = web.create_sim_arm
+        with patch.object(web, 'create_sim_arm', side_effect=lambda *a, **kw: factory(*a, stepped=True, **kw)), \
+                patch.object(m, '_open_cameras'):
+            await m.connect('sim', None, 921600, 99)
+        self.addAsyncCleanup(m.disconnect)
+        await m.enable(30., 1., .6)
+        await m.set_rcm_mode(True)
+        self.assertTrue(m._rcm_mode)
+        with self.subTest('zero-speed commands do not move'):
+            before = m.arm.get_target()
+            m._rcm_tick(.01, 0., .04, factor=0.)
+            self.assertEqual(m.arm.get_target(), before)
+        with self.subTest('solver sees actual limits'):
+            await m.set_window(.9)
+            m._rcm_tick(0., 0., .04)
+            for mid in web.ARM_IDS:
+                lim = m.arm.limiter.limit_of(mid)
+                self.assertEqual(m._rcm_solver.soft[mid], (lim.pos_min, lim.pos_max))
+
     async def test_pitch_moves_about_the_captured_tip_for_the_entire_sweep(self):
         import numpy as np
         from arm_control.kinematics import _rotvec_from_matrix

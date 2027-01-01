@@ -60,7 +60,7 @@ from .deeparm_limits import (
     build_rl_limits,
     urdf_soft_limits_deg,
 )
-from .ws_client import DeepArmWsClient, fetch_camera
+from .ws_client import DeepArmWsClient, DeepArmWsError, fetch_camera
 
 
 class DeepArmError(RuntimeError):
@@ -190,8 +190,13 @@ class _WsBackend(_Backend):
         return self.client.age() if self.client is not None else float("inf")
 
     def set_targets(self, targets: dict):
-        for mid, pos in targets.items():
-            self.client.send({"type": "set_target", "id": int(mid), "pos": float(pos)})
+        try:
+            result = self.client.request_targets(targets)
+        except DeepArmWsError as exc:
+            raise DeepArmSafetyError(str(exc)) from exc
+        if result.get("accepted") is not True:
+            raise DeepArmSafetyError("[{}] 关节批量目标未获受理（ID={}）".format(
+                result.get("code", "UNKNOWN"), result.get("joint_id")))
 
     def enable(self, kp, kd, window):
         self.client.send({"type": "enable", "kp": float(kp), "kd": float(kd),

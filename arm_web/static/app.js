@@ -1062,9 +1062,9 @@
       });
       const d = await resp.json();
       const txt = d.ok
-        ? "✔ 视觉抓取完成：" + d.rounds + " 轮，残余 " + fmt1(d.err_px) + " px" +
+        ? "✔ 视觉对准完成：" + d.rounds + " 轮，残余 " + fmt1(d.err_px) + " px" +
           (d.descended_m ? "，下降 " + fmt3(d.descended_m) + " m" : "") +
-          (d.closed ? "，已合爪" : "")
+          (d.close_commanded ? "，合爪指令已发出（夹爪状态未确认）" : "")
         : "✖ 视觉抓取未完成：" + (d.reason || ("HTTP " + resp.status));
       visionSetHint(txt, !d.ok);
       alertLog(d.ok ? "info" : "warn", txt);
@@ -1448,10 +1448,13 @@
       alertLog("error", "急停：停止点动失败（仍会下发急停）" + e);
     }
     try {
-      send({ type: "estop" });
-      // 语音确认（2026-10-15 用户要求）：与手柄**短震**一起构成急停的双重反馈
-      speak("已急停", 1.0);
-      alertLog("error", "已发送急停 ESTOP");
+      if (!send({ type: "estop" })) {
+        speak("急停未发送", 1.0);
+        alertLog("error", "急停未发送：连接不可用，请使用现场急停");
+        return;
+      }
+      speak("急停已请求，停止尚未确认", 1.0);
+      alertLog("warn", "急停请求已提交，停止尚未确认");
     } catch (e) {
       alertLog("error", "急停指令发送失败：" + e);
     }
