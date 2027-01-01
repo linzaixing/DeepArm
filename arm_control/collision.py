@@ -127,11 +127,11 @@ class ModelCollisionChecker:
 
     def contacts(self, q_rad, gripper_rad):
         from arm_control.kinematics import ARM_JOINT_NAMES
-        from arm_control.mujoco_arm import GRIPPER_JOINT, GRIPPER_RATIO
+        from arm_control.mujoco_arm import set_gripper_pose
 
         for name, value in zip(ARM_JOINT_NAMES, q_rad, strict=True):
             self.data.joint(name).qpos[0] = value
-        self.data.joint(GRIPPER_JOINT).qpos[0] = GRIPPER_RATIO * gripper_rad
+        set_gripper_pose(self.data, gripper_rad)
         self.mj.mj_forward(self.model, self.data)
         return sorted({tuple(sorted((self.model.body(self.model.geom_bodyid[c.geom1]).name or "world",
                                      self.model.body(self.model.geom_bodyid[c.geom2]).name or "world")))

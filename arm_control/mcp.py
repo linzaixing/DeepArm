@@ -35,6 +35,11 @@ def create_server(capabilities: ArmCapabilities):
         """Submit an absolute position batch. Use URDF radians for IDs 1–5 and motor radians for gripper ID 6. An accepted goal is not measured arrival."""
         return capabilities.joint_command((target.id, target.position_rad) for target in targets)
 
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=False), structured_output=True)
+    def cancel_motion() -> dict[str, Any]:
+        """Withdraw the active target and hold measured position; check joint_status to verify rest."""
+        return capabilities.cancel_motion()
+
     @server.tool(annotations=readonly, structured_output=True)
     def forward_kinematics(joint_angles_rad: ArmAngles) -> dict[str, Any]:
         """Compute base_link to tool_tcp pose from URDF radians ordered by IDs 1–5. Translation is in metres."""

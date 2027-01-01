@@ -1,6 +1,6 @@
 # DeepArm 通用关节与运动学 MCP
 
-DeepArm 的 MCP 通过本地标准输入输出提供四项原子能力，默认运行独立的 CPU MuJoCo 关节仿真；PushT、视觉抓取、任务规划和整条路径验证属于应用层。可显式设置 `DEEPARM_SIM_ENGINE=lightweight` 使用轻量测试后端。
+DeepArm 的 MCP 通过本地标准输入输出提供关节、运动学和取消能力，默认运行独立的 CPU MuJoCo 关节仿真；PushT、视觉抓取、任务规划和整条路径验证属于应用层。可显式设置 `DEEPARM_SIM_ENGINE=lightweight` 使用轻量测试后端。
 
 ## 客户端启动
 
@@ -16,8 +16,9 @@ uv run --python 3.12 --no-project --with 'mcp==1.30.0' --with 'mujoco>=3.3.7,<3.
 
 | 工具 | 输入 | 结果 |
 | --- | --- | --- |
-| `joint_status` | `joint_ids`：可选 ID 列表，省略查全部。 | 实测位置/速度/力矩/温度、反馈时间与有效性、目标、限位、故障。无有效反馈时，实测值为 `null`。 |
+| `joint_status` | `joint_ids`：可选 ID 列表，省略查全部。 | 实测位置/速度/力矩/温度、反馈时间与有效性、目标、限位、故障。`motion.stop_confirmed` 报告所查关节是否以新鲜反馈确认持续停稳。无有效反馈时，实测值为 `null`。 |
 | `joint_command` | `targets`：`[{"id":1,"position_rad":0.08}]`，可批量指定绝对位置。 | 整批先校验，`accepted` 只代表目标已受理；调用 `joint_status` 复查实测是否到位。 |
+| `cancel_motion` | 无 | 撤回活跃目标并请求保持实测位置。`accepted` 不等于停稳；继续看 `joint_status`。 |
 | `forward_kinematics` | `joint_angles_rad`：按 ID1–ID5 排列的五个角度。 | `base_link → tool_tcp` 的 4×4 刚体变换矩阵，平移用米。 |
 | `inverse_kinematics` | `pose`：同一坐标系 4×4 矩阵；`seed_rad`：五轴种子角；`require_orientation`：默认 `false`。 | 收敛标记、位置与姿态残差；仅在收敛时返回符合 `joint_command` 格式的 `targets`。 |
 
@@ -29,4 +30,4 @@ uv run --python 3.12 --no-project --with 'mcp==1.30.0' --with 'mujoco>=3.3.7,<3.
 uv run --python 3.12 --no-project --with 'mcp==1.30.0' --with 'mujoco>=3.3.7,<3.4' python -m unittest discover -s tests -p test_deeparm_mcp.py -v
 ```
 
-官方客户端测试走真实 stdio：发现四项工具、批量目标拒绝、正解、逆解、下发、读回和不可达拒绝。[仓库结构与复查记录](arm-capabilities-architecture.md)
+官方客户端测试走真实 stdio：发现工具、批量目标拒绝、正解、逆解、下发、读回、取消和不可达拒绝。MCP 与 Open-RUA 共用 [底层运动会话](motion-core-design.md)。

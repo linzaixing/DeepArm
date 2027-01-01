@@ -52,6 +52,9 @@ URDF_PATH = str(Path(__file__).resolve().parent / "urdf" / "URDF_armv001_a3tip.u
 BASE_FRAME = "base_link"
 TOOL_FRAME = "tool_tcp"
 GRIPPER_TIP_FRAME = "gripper_tip"
+GRIPPER_JOINT = "sim_gripper"
+GRIPPER_SLIDE_JOINTS = ("gripper_left_slide", "gripper_right_slide")
+GRIPPER_ROD_JOINTS = ("gripper_left_rod_joint", "gripper_right_rod_joint")
 ARM_JOINT_NAMES = ("first_joint", "second_joint", "third_joint", "fourth_joint", "fifth_joint")
 
 

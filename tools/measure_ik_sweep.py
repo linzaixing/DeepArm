@@ -72,13 +72,21 @@ def static_reach(arm, grid):
 
 
 def moving_meshes(arm):
+    from mujoco import mjtGeom
+
     model = arm.model
-    return [(geom, model.mesh_vert[int(model.mesh_vertadr[mesh]):
-            int(model.mesh_vertadr[mesh] + model.mesh_vertnum[mesh])])
-            for geom in range(model.ngeom)
-            if int(model.body_rootid[model.geom_bodyid[geom]]) != 0
-            and model.body(int(model.geom_bodyid[geom])).name != 'base_link'
-            and model.geom_contype[geom] and (mesh := int(model.geom_dataid[geom])) >= 0]
+    out = []
+    for geom in range(model.ngeom):
+        body = int(model.geom_bodyid[geom])
+        if not model.body_rootid[body] or model.body(body).name == 'base_link' or not model.geom_contype[geom]:
+            continue
+        if model.geom_type[geom] == mjtGeom.mjGEOM_MESH:
+            mesh = int(model.geom_dataid[geom])
+            start = int(model.mesh_vertadr[mesh])
+            out.append((geom, model.mesh_vert[start:start + int(model.mesh_vertnum[mesh])]))
+        elif model.geom_type[geom] == mjtGeom.mjGEOM_BOX:
+            out.append((geom, np.array(list(itertools.product((-1., 1.), repeat=3))) * model.geom_size[geom]))
+    return out
 
 
 def mesh_extrema(arm, meshes):

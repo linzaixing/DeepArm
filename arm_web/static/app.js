@@ -276,7 +276,7 @@
 
     renderJoints(st.joints || []);
     // 仿真窗口：关节角直接吃服务端快照的 joints[].q（URDF rad），与真机/仿真同步
-    if (window.SimView && window.SimView.update) window.SimView.update(st.joints || [], !!st.connected);
+    if (window.SimView && window.SimView.update) window.SimView.update(st.joints || [], !!st.connected, st.gripper);
     renderGripper(st.gripper || null);
     S.replaying = !!st.replaying;
     renderRec(st.rec || null);

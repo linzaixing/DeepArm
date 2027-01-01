@@ -71,7 +71,7 @@ class SimArm:
 
     engine = "lightweight"
 
-    def __init__(self, limits, loop_hz: float = 100.0, *, stepped: bool = False):
+    def __init__(self, limits, loop_hz: float = 100.0, *, stepped: bool = False, reference_acceleration=None):
         """
         Args:
             limits: `JointLimit` 列表（与真机用同一套构造方式）
@@ -86,6 +86,9 @@ class SimArm:
         self._simulation_time = 0.0
 
         self._lock = threading.Lock()
+        from .motion import MotionSession
+
+        self._motion = MotionSession(self.limiter.limits, 1. / self.loop_hz, reference_acceleration)
         self._hold_epoch = 0
         self._targets = {}
         self._gains = {}
@@ -150,7 +153,9 @@ class SimArm:
             for mid in ids:
                 limit = self.limiter.limit_of(mid)
                 pos = self._q.get(mid, math.nan)
-                if (not self._running or mid not in self._enabled_ids
+                stamp = self._feedback_times.get(mid)
+                if (not self._running or mid not in self._enabled_ids or self._issues.get(mid)
+                        or stamp is None or not 0 <= self.feedback_clock() - stamp[1] <= .25
                         or not math.isfinite(pos) or not limit.pos_min <= pos <= limit.pos_max):
                     return False
                 positions[mid] = pos
@@ -158,7 +163,30 @@ class SimArm:
             for mid, pos in positions.items():
                 self.limiter.commit(mid, pos)
             self._hold_epoch += 1
+            self._motion.reset({mid: self._targets[mid] for mid in self._enabled_ids}, state='cancelled')
             return True
+
+    def cancel_motion(self):
+        with self._lock:
+            ids = tuple(self._enabled_ids)
+        if not self._running or not ids:
+            return 'NOT_ENABLED'
+        if self.hold_measured_positions(ids):
+            return 'CANCELLED'
+        self.emergency_stop(verbose=False)
+        return 'FEEDBACK_UNAVAILABLE'
+
+    def motion_status(self, ids=None):
+        with self._lock:
+            return self._motion.status(self.feedback_clock(), active=self._running and self._enabled, ids=ids)
+
+    def motion_sample_batch(self, ids):
+        """Keep motion evidence and the positions that support it in one snapshot."""
+        with self._lock:
+            now = self.feedback_clock()
+            samples = {mid: (dict(self._feedback.get(mid) or {}), self._feedback_times.get(mid),
+                             self._targets.get(mid), list(self._issues.get(mid, []))) for mid in ids}
+            return samples, now, self._motion.status(now, active=self._running and self._enabled, ids=ids)
 
     def submit_position_targets(self, targets, max_feedback_age_s):
         """Validate and enqueue the entire simulated position batch under one lock."""
@@ -177,6 +205,7 @@ class SimArm:
                         or self._issues.get(mid) or not math.isfinite(feedback.get("position_rad", math.nan))):
                     return "FEEDBACK_UNAVAILABLE", mid
             self._targets.update(targets)
+            self._motion.accept({mid: self._targets[mid] for mid in self._enabled_ids})
             return "ACCEPTED", None
 
     def position_target_within_limits(self, mid, value):
@@ -276,6 +305,7 @@ class SimArm:
             self._feedback_times.clear()
             self._issues.clear()
             self._enabled_ids = set(ids)
+            self._motion.reset(self._targets)
         self.limiter.reset()
         for m in ids:
             self.limiter.commit(m, pos[m])
@@ -294,6 +324,7 @@ class SimArm:
             self._targets.clear()
             self._gains.clear()
             self._enabled_ids.clear()
+            self._motion.reset()
         self.limiter.reset()
         self._enabled = False
         if verbose:
@@ -304,6 +335,7 @@ class SimArm:
         self._enabled = False
         with self._lock:
             self._enabled_ids.clear()
+            self._motion.reset(state='faulted')
             for m in self.ids:
                 self._qd[m] = 0.0
                 self._tau[m] = 0.0
@@ -371,7 +403,7 @@ class SimArm:
                 next_t = time.perf_counter()
 
     def _position_references(self, targets, dt):
-        return {mid: (goal, 0.) for mid, goal in targets.items()}
+        return self._motion.references(targets, dt)
 
     def _step(self, dt: float):
         with self._lock:
@@ -436,6 +468,8 @@ class SimArm:
                 self._feedback_times[mid] = (time.time(), self.feedback_clock())
                 self._issues[mid] = self.limiter.check_feedback(
                     mid, fb, expect_enabled=True)
+            self._motion.observe(self._feedback, self._feedback_times, self._issues,
+                                 {mid: cmd['pos'] for mid, cmd in commands.items()}, self.feedback_clock())
 
     def _integrate_batch(self, commands, dt):
         for mid, cmd in commands.items():

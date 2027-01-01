@@ -4,6 +4,20 @@ import unittest
 
 @unittest.skipUnless(importlib.util.find_spec("mujoco"), "requires MuJoCo")
 class MuJoCoPushTests(unittest.TestCase):
+    def test_live_linkage_lifts_free_pen_before_push(self):
+        import mujoco as mj
+        from arm_control.pusht_mujoco import Scene
+
+        scene = Scene(grasped=True)
+        joint = scene.model.joint('pen_free')
+        self.assertEqual(joint.type[0], mj.mjtJoint.mjJNT_FREE)
+        self.assertEqual(scene.model.body_parentid[scene.pen], 0)
+        self.assertEqual(scene.model.neq, 2)  # linkage pins only
+        scene.pick_pen()
+        self.assertTrue(scene._pen_contact())
+        self.assertEqual(scene.grip_steps, 500)
+        self.assertLess(scene.slip_peak_m, .001)
+
     def test_urdf_fk_and_tip_jacobian(self):
         from arm_control.pusht_mujoco import Scene
 

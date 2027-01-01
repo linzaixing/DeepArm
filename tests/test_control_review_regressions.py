@@ -290,7 +290,7 @@ class ModelAndEnableReviewTests(unittest.TestCase):
                     traj = {'unit': 'rad', 'frame': 'motor', 'ids': ids,
                             'samples': [{'t': 0., 'q': pose}, {'t': .12, 'q': pose}]}
                     if pose is colliding:
-                        with self.assertRaisesRegex(TeachError, 'TRAJ_COLLISION.*base_link.*sim_jaw'):
+                        with self.assertRaisesRegex(TeachError, 'TRAJ_COLLISION.*base_link.*gripper_left_finger'):
                             prepare_replay(arm, traj, mapping=mapping)
                     else:
                         traj['samples'][1]['q'] = [.02, 0., 0., 0., 0., 0.]

@@ -95,7 +95,7 @@ from arm_control.vision import (
 
 from .grasp import GRIP_KD, GRIP_KP, CameraPixelSource, GraspRunner, SyntheticScene
 from arm_control.kinematics import GRIPPER_TIP_FRAME
-from arm_control.mujoco_arm import MujocoGravityCompensator, create_sim_arm
+from arm_control.mujoco_arm import MujocoGravityCompensator, create_sim_arm, gripper_linkage_pose
 
 if CV2_AVAILABLE:  # pragma: no cover - 取决于环境
     import cv2
@@ -937,6 +937,11 @@ class ArmWebManager:
                 "lo": _r(limiter.limit_of(GRIPPER_ID).pos_min),
                 "hi": _r(limiter.limit_of(GRIPPER_ID).pos_max),
             }
+            if getattr(self.arm, "engine", None) == "mujoco":
+                snap["gripper"]["model_joints"] = self.arm.gripper_joints()
+            elif (pos := f.get("position_rad")) is not None and math.isfinite(pos):
+                lo, hi = ARM_MOTOR_LIMITS[GRIPPER_ID]
+                snap["gripper"]["model_joints"] = gripper_linkage_pose(max(lo, min(hi, pos)))
         return snap
 
     # ------------------------------------------------------------ 连接
@@ -1553,6 +1558,8 @@ class ArmWebManager:
         self._write_target(mid, pos)
 
     def set_target_batch(self, rows):
+        from arm_control.capabilities import submit_joint_command
+
         if not self._require_enabled():
             return {"accepted": False, "code": "NOT_ENABLED"}
         if self._motion_owner() != "idle":
@@ -1560,23 +1567,9 @@ class ArmWebManager:
         arm = self.arm
         if not isinstance(rows, list) or not 1 <= len(rows) <= len(arm.limiter.ids):
             return {"accepted": False, "code": "INVALID_TARGETS"}
-        targets = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                return {"accepted": False, "code": "INVALID_TARGETS"}
-            mid, pos = row.get("id"), row.get("pos")
-            if type(mid) is not int or mid not in arm.limiter:
-                return {"accepted": False, "code": "UNKNOWN_JOINT"}
-            if mid in targets:
-                return {"accepted": False, "code": "DUPLICATE_JOINT", "joint_id": mid}
-            try:
-                if type(pos) not in (int, float) or not math.isfinite(pos):
-                    raise ValueError("invalid position")
-            except (ValueError, OverflowError):
-                return {"accepted": False, "code": "INVALID_POSITION", "joint_id": mid}
-            targets[mid] = float(pos)
-        code, mid = arm.submit_position_targets(targets, .25)
-        return {"accepted": code == "ACCEPTED", "code": code, "joint_id": mid}
+        if not all(isinstance(row, dict) for row in rows):
+            return {"accepted": False, "code": "INVALID_TARGETS"}
+        return submit_joint_command(arm, ((row.get('id'), row.get('pos')) for row in rows))
 
     def _write_target(self, mid, pos):
         """Local write primitive; external callers must go through set_target."""
@@ -3729,6 +3722,8 @@ class ArmWebManager:
            也不会猛冲。这与 `DragTeacher.replay()` 的策略一致，但额外支持
            从网页侧随时中止（stop Event）。
         """
+        from arm_control.motion import MotionSession
+
         started = settled = False
         tag = "stop"
         try:
@@ -3797,7 +3792,9 @@ class ArmWebManager:
             # The control loop can still be chasing the last target after the
             # producer has sent its last frame. Retain motion ownership here.
             deadline = time.monotonic() + 5.0
-            within_since = None
+            tracking = MotionSession(arm.limiter.limits, 1. / arm.loop_hz, position_tolerance=.02,
+                                     velocity_tolerance=.05, require_applied=False)
+            tracking.reset(dict(zip(ids, dense[-1][1], strict=True)), state='executing')
             while arm is self.arm and arm.is_running and not stop.is_set():
                 now = time.monotonic()
                 if now >= deadline:
@@ -3805,23 +3802,14 @@ class ArmWebManager:
                     print("[回放] 未确认末帧到位，撤回未完成目标")
                     break
                 samples = arm.fresh_motion_feedback(ids)
-                arrived = all(
-                    mid in samples
-                    and (p := samples[mid][0].get("position_rad")) is not None
-                    and math.isfinite(p)
-                    and abs(p - target) <= .02
-                    and (v := samples[mid][0].get("velocity_rad_s")) is not None
-                    and math.isfinite(v) and abs(v) <= .05
-                    for mid, target in zip(ids, dense[-1][1], strict=True)
-                )
-                if arrived:
-                    if within_since is None:
-                        within_since = {mid: samples[mid][1] for mid in ids}
-                    if all(samples[mid][1] - within_since[mid] >= .15 for mid in ids):
-                        tag, settled = "settled", True
-                        break
-                else:
-                    within_since = None
+                feedback, timestamps = {}, {}
+                for mid, (sample, stamp) in samples.items():
+                    feedback[mid], timestamps[mid] = sample, (None, stamp)
+                clock = getattr(arm, "feedback_clock", time.monotonic)()
+                tracking.observe(feedback, timestamps, {}, {}, clock)
+                if tracking.status(clock)["stop_confirmed"]:
+                    tag, settled = "settled", True
+                    break
                 stop.wait(.02)
         except Exception as exc:  # noqa: BLE001
             print("[回放] 异常：{}: {}".format(type(exc).__name__, exc))

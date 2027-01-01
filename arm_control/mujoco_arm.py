@@ -8,13 +8,36 @@ from dataclasses import replace
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from .joint_reference import JointReference
-from .kinematics import ARM_JOINT_NAMES, URDF_PATH
+from .kinematics import ARM_JOINT_NAMES, GRIPPER_JOINT, GRIPPER_ROD_JOINTS, GRIPPER_SLIDE_JOINTS, URDF_PATH
 from .protocol import ARM_MOTOR_LIMITS
 from .sim_arm import AMBIENT_TEMP, PHYSICS_DT, SIM_TORQUE_LIMIT, SimArm
 
-GRIPPER_JOINT = "sim_gripper"
-GRIPPER_RATIO = .22  # Illustrative motor-to-jaw rotation, not measured linkage calibration.
+GRIPPER_PAD_GEOMS = ("gripper_left_pad", "gripper_right_pad")
+GRIPPER_MAX_MOTOR_TORQUE_NM = .88
+
+
+def gripper_linkage_pose(angle):
+    """Planar crank geometry (matching the URDF) for consistent initialization."""
+    radius, phase, length = .0295, .55, .059
+
+    def endpoint(theta):
+        return radius * math.cos(theta) + math.sqrt(length**2 - (radius * math.sin(theta))**2)
+
+    travel = endpoint(phase) - endpoint(phase + angle)
+    rod = math.asin(radius * math.sin(phase) / length) - angle - math.asin(radius * math.sin(phase + angle) / length)
+    return {GRIPPER_JOINT: angle, **dict.fromkeys(GRIPPER_SLIDE_JOINTS, travel), **dict.fromkeys(GRIPPER_ROD_JOINTS, rod)}
+
+
+def set_gripper_pose(data, motor_rad, velocity=0.):
+    """Initialize the closed chain; forward dynamics never writes these joints directly."""
+    lo, hi = ARM_MOTOR_LIMITS[6]
+    angle = min(hi, max(lo, motor_rad))
+    before = gripper_linkage_pose(angle - 1e-6) if velocity else None
+    after = gripper_linkage_pose(angle + 1e-6) if velocity else None
+    for name, value in gripper_linkage_pose(angle).items():
+        joint = data.joint(name)
+        joint.qpos[0] = value
+        joint.qvel[0] = (after[name] - before[name]) / 2e-6 * velocity if velocity else 0.
 
 
 class MujocoGravityCompensator:
@@ -43,22 +66,37 @@ class MujocoGravityCompensator:
         return {}  # MuJoCo applies the compensation to the bodies, not to the motors.
 
 
-def load_urdf_mjcf():
+def load_urdf_mjcf(*, fixture_urdf=None):
     """Compile this repository's URDF and preserve fixed frames and visual meshes."""
     import mujoco as mj
 
     path = Path(URDF_PATH)
     urdf = ET.parse(path).getroot()
+    if fixture_urdf is not None:
+        fixture_urdf(urdf)
     ET.SubElement(ET.SubElement(urdf, "mujoco"), "compiler", strippath="false",
                   discardvisual="false", fusestatic="false")
     for mesh in urdf.iter("mesh"):
         mesh.set("filename", str(path.parent / mesh.attrib["filename"]))
     spec = mj.MjSpec.from_string(ET.tostring(urdf, encoding="unicode"))
     spec.compile()
-    return ET.fromstring(spec.to_xml())
+    root = ET.fromstring(spec.to_xml())
+    # URDF is a tree: close each rod/slider pin joint in MuJoCo.
+    if urdf.find(f"joint[@name='{GRIPPER_JOINT}']") is not None:
+        equality = ET.SubElement(root, "equality")
+        for side, sign in (("left", -1), ("right", 1)):
+            rod = root.find(f".//body[@name='gripper_{side}_rod']")
+            finger = root.find(f".//body[@name='gripper_{side}_finger']")
+            rod_pin, slide_pin = f"{side}_rod_end", f"{side}_slide_pin"
+            ET.SubElement(rod, "site", name=rod_pin, pos=".059 0 0", size=".0015", rgba=".85 .7 .32 1")
+            ET.SubElement(finger, "site", name=slide_pin, pos=f"{sign * .08209897745772947} 0 .0465",
+                          size=".0015", rgba=".85 .7 .32 1")
+            ET.SubElement(equality, "connect", name=f"{side}_rod_pin", site1=rod_pin, site2=slide_pin,
+                          solref=".004 1", solimp=".999 .9999 .001")
+    return root
 
 
-def _model():
+def _model(scene_setup=None):
     import mujoco as mj
 
     root = load_urdf_mjcf()
@@ -74,22 +112,29 @@ def _model():
         joint = body.find("joint")
         if joint is not None:
             body.set("gravcomp", "1")
-            joint.set("armature", ".018")
-            joint.set("damping", ".12")
+            joint.set("armature", ".025" if joint.get("type") == "slide" else ".018")
+            joint.set("damping", "2.0" if joint.get("type") == "slide" else ".12")
+            if joint.get("name") == GRIPPER_JOINT:
+                joint.set("armature", ".0025")
+                joint.set("damping", ".055")
+            elif joint.get("name") in GRIPPER_ROD_JOINTS:
+                joint.set("armature", ".000025")
+                joint.set("damping", ".004")
         for geom in body.findall("geom"):
             if geom.get("contype") != "0":
                 geom.set("contype", "1")
                 geom.set("conaffinity", "3")
-    wrist = world.find(".//body[@name='fifth_Link']")
-    jaw = ET.SubElement(wrist, "body", name="sim_jaw", gravcomp="1")
-    ET.SubElement(jaw, "inertial", pos="0 -.1 0", mass=".025", diaginertia=".0002 .0002 .0002")
-    ET.SubElement(jaw, "joint", name=GRIPPER_JOINT, type="hinge", axis="0 1 0", pos="0 -.106 0",
-                  range=f"0 {ARM_MOTOR_LIMITS[6][1] * GRIPPER_RATIO}", limited="true", armature=".004")
-    for geom in wrist.findall("geom"):
-        if geom.get("mesh") == "jaw":
-            wrist.remove(geom)
-            jaw.append(geom)
+                if geom.get("name") in GRIPPER_PAD_GEOMS:
+                    geom.set("friction", "1.1 .006 .0002")
+                    geom.set("condim", "4")
+                    geom.set("priority", "1")
+                    # The default soft contact allowed millimetres of penetration
+                    # at a thin jaw; the tilted workpiece could then leave a pad.
+                    geom.set("solref", ".005 1")
+                    geom.set("solimp", ".98 .995 .001")
     ET.SubElement(ET.SubElement(root, "contact"), "exclude", body1="base_link", body2="first_Link")
+    if scene_setup is not None:
+        scene_setup(world)
     return mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
 
 
@@ -97,20 +142,16 @@ class MujocoArm(SimArm):
     engine = "mujoco"
 
     def __init__(self, limits, loop_hz=100.0, *, stepped=False, motor_mapping=None,
-                 reference_acceleration=None):
+                 reference_acceleration=None, scene_setup=None):
         import mujoco as mj
 
         self._mj = mj
-        self.model = _model()
+        self.model = _model(scene_setup)
         self.data = mj.MjData(self.model)
         self._default_gravity_comp = self.model.body_gravcomp.copy()
         self._arm_comp_bodies = [int(self.model.jnt_bodyid[self.model.joint(name).id])
                                  for name in ARM_JOINT_NAMES]
         self.frame_callback = None
-        if reference_acceleration is not None and not stepped:
-            raise ValueError("Synchronized joint references require stepped simulation")
-        self._reference_acceleration = reference_acceleration
-        self._joint_reference = None
         self._remainder = 0.0
         mapping = motor_mapping or {}
         self._channels = {}
@@ -121,7 +162,7 @@ class MujocoArm(SimArm):
             if not 1 <= mid <= 6:
                 raise ValueError(f"No MuJoCo joint for ID{mid}")
             joint = self.model.joint(GRIPPER_JOINT if mid == 6 else ARM_JOINT_NAMES[mid - 1]).id
-            scale, offset = (GRIPPER_RATIO, 0.) if mid == 6 else mapping.get(mid, (1., 0.))
+            scale, offset = (1., 0.) if mid == 6 else mapping.get(mid, (1., 0.))
             if not math.isfinite(offset) or (mid != 6 and scale not in (-1., 1.)):
                 raise ValueError(f"Invalid motor/model mapping for ID{mid}")
             lo, hi = sorted(float(bound) / scale + offset for bound in self.model.jnt_range[joint])
@@ -130,11 +171,11 @@ class MujocoArm(SimArm):
             if physical.pos_min >= physical.pos_max:
                 raise ValueError(f"Empty model and control limit intersection for ID{mid}")
             self.model.jnt_range[joint] = sorted((scale * (physical.pos_min - offset),
-                                                 scale * (physical.pos_max - offset)))
+                                                  scale * (physical.pos_max - offset)))
             q, v = int(self.model.jnt_qposadr[joint]), int(self.model.jnt_dofadr[joint])
             self._channels[mid] = (q, v, scale, offset)
             model_limits.append(physical)
-        super().__init__(model_limits, loop_hz, stepped=stepped)
+        super().__init__(model_limits, loop_hz, stepped=stepped, reference_acceleration=reference_acceleration)
         for limit in model_limits:
             offset = self._channels[limit.mid][3]
             self.preset(limit.mid, min(limit.pos_max, max(limit.pos_min, offset)))
@@ -162,15 +203,6 @@ class MujocoArm(SimArm):
                     self.limiter.commit(mid, min(hi, max(lo, self._q[mid])))
         return True
 
-    def _position_references(self, targets, dt):
-        if self._reference_acceleration is None:
-            return super()._position_references(targets, dt)
-        if not dt:
-            self._joint_reference = JointReference(
-                targets, self.limiter.limits, self._reference_acceleration, 1. / self.loop_hz)
-            return super()._position_references(targets, dt)
-        return self._joint_reference.advance(targets, dt)
-
     def preset(self, mid, pos, vel=0.0):
         """Set model state for initialization and offline fixtures."""
         q, v, scale, offset = self._channels[int(mid)]
@@ -178,7 +210,14 @@ class MujocoArm(SimArm):
             self._q[mid], self._qd[mid] = float(pos), float(vel)
             self.data.qpos[q] = scale * (pos - offset)
             self.data.qvel[v] = scale * vel
+            if mid == 6:
+                set_gripper_pose(self.data, pos, vel)
             self._mj.mj_forward(self.model, self.data)
+
+    def gripper_joints(self):
+        with self._lock:
+            return {name: float(self.data.joint(name).qpos[0])
+                    for name in (GRIPPER_JOINT, *GRIPPER_SLIDE_JOINTS, *GRIPPER_ROD_JOINTS)}
 
     def emergency_stop(self, verbose=True):
         super().emergency_stop(verbose)
@@ -222,9 +261,17 @@ class MujocoArm(SimArm):
                 q, v, scale, offset = self._channels[mid]
                 position = self.data.qpos[q] / scale + offset
                 velocity = self.data.qvel[v] / scale
-                tau = cmd["kp"] * (cmd["pos"] - position) + cmd["kd"] * (cmd["vel"] - velocity) + cmd["torque"]
-                # Bound drive effort in motor coordinates; the gripper ratio is part of the simulated linkage.
-                self._tau[mid] = min(max(tau, -SIM_TORQUE_LIMIT), SIM_TORQUE_LIMIT) if self._enabled else 0.
+                kd = cmd["kd"]
+                if mid == 6:
+                    # Velocity feedback is an explicit force. On the light rotor,
+                    # large arm gains can reverse velocity on each physics tick.
+                    # The reflected inertia is at least the rotor armature.
+                    kd = min(kd, .8 * self.model.dof_armature[v] / self.model.opt.timestep)
+                tau = cmd["kp"] * (cmd["pos"] - position) + kd * (cmd["vel"] - velocity) + cmd["torque"]
+                # ID6 torque is applied only to the rotor; the linkage and
+                # contact forces are solved together with the two passive slides.
+                bound = GRIPPER_MAX_MOTOR_TORQUE_NM if mid == 6 else SIM_TORQUE_LIMIT
+                self._tau[mid] = min(max(tau, -bound), bound) if self._enabled else 0.
                 self.data.qfrc_applied[v] = self._tau[mid] * scale
             self._mj.mj_step(self.model, self.data)
         if steps:
@@ -240,11 +287,13 @@ class MujocoArm(SimArm):
 
 
 def create_sim_arm(limits, loop_hz=100.0, *, stepped=False, engine=None, motor_mapping=None,
-                   reference_acceleration=None):
+                   reference_acceleration=None, scene_setup=None):
     engine = engine or os.getenv("DEEPARM_SIM_ENGINE", "mujoco")
     if engine == "lightweight":
+        if scene_setup is not None:
+            raise ValueError('This scene requires MuJoCo')
         return SimArm(limits, loop_hz, stepped=stepped)
     if engine != "mujoco":
         raise ValueError(f"Unknown simulation engine: {engine}")
     return MujocoArm(limits, loop_hz, stepped=stepped, motor_mapping=motor_mapping,
-                     reference_acceleration=reference_acceleration)
+                     reference_acceleration=reference_acceleration, scene_setup=scene_setup)

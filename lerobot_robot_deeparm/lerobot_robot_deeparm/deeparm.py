@@ -293,8 +293,12 @@ class _SimBackend(_Backend):
         return 0.0
 
     def set_targets(self, targets: dict):
-        for mid, pos in targets.items():
-            self.sim.set_target(int(mid), float(pos))
+        from arm_control.capabilities import submit_joint_command
+
+        receipt = submit_joint_command(self.sim, targets.items())
+        if not receipt['accepted']:
+            raise DeepArmSafetyError('[{}] 关节批量目标未获受理（ID={}）'.format(
+                receipt['code'], receipt.get('joint_id')))
 
     def enable(self, kp, kd, window):
         self.sim.enable(self._ids(), kp=float(kp), kd=float(kd), settle=self._settle,

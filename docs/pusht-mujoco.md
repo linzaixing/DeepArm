@@ -1,6 +1,6 @@
 # DeepArm 三维 PushT 仿真
 
-本演示使用项目的五轴 DeepArm URDF 和原 STL 网格，腕部加装一个固定圆头推杆。桌面、自由刚体 T 块、推杆与机械臂都由同一个 MuJoCo 场景计算；T 块在仿真推进过程中只因物理接触改变姿态。视频同时显示斜视角和俯视角。绿色轮廓只用于标记目标，不参与碰撞。
+本演示使用项目的 DeepArm URDF，腕部加装一个固定圆头推杆。为保持原基准可复现，推杆场景使用原有刚性安装，不加载抓取场景的活动爪指。桌面、自由刚体 T 块、推杆与机械臂都由同一个 MuJoCo 场景计算；T 块在仿真推进过程中只因物理接触改变姿态。视频同时显示斜视角和俯视角。绿色轮廓只用于标记目标，不参与碰撞。
 
 ## 离线运行
 
@@ -29,3 +29,20 @@ xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 MUJOCO_GL=glfw uv run --python 3.12 --no
 ```bash
 uv run --python 3.12 --no-project --with 'mujoco==3.3.7' --with shapely python -m unittest discover -s tests -p test_pusht_mujoco.py -v
 ```
+
+## 五场景：同一套相机闭环规则
+
+`arm_control.pusht_mujoco_rules` 独立于前文的固定动作演示。五组只指定起始与目标摆位，包含对角平移、双向旋转、远近转运及平移反转。每次推完撤到相机视线之外，重新从 RGB 轮廓估计物块位置和方向；规则依据 T 形边缘、接触方向和力臂挑选下一推。不使用逐场景动作表、MuJoCo 物块真值、仿真候选试推或学习模型。目标位姿由任务提供；仿真真值仅用于记录覆盖率和视觉误差。GIF 为实际物理过程的加速抽帧。
+
+五组规则场景现在直接加载新版连杆夹爪。笔带平面夹持套，初始竖放在支座上；自由关节没有与腕部焊接。夹爪从张开状态闭合，经双侧物理接触夹住并提离支座，之后逐步检查双侧接触和笔尖相对腕部参考的最大偏移。仿真以笔尖相对腕部的测量值作工具坐标补偿，真机需要用可观测的工具标定/测量替换，不应直接沿用仿真数据。原固定推杆只用于上面的历史基准。
+
+最新五组录像：[MP4](media/DeepArm-PushT-Gripped-Pen-Five-Scenes.mp4) · [GIF](media/DeepArm-PushT-Gripped-Pen-Five-Scenes.gif) · [逐推数据](media/DeepArm-PushT-Gripped-Pen-Five-Scenes.json)。44 次正式推送，五组实测重叠率均超过 99%；MP4 由同一段加速 GIF 转码。
+
+```bash
+xvfb-run -a env LP_NUM_THREADS=2 LIBGL_ALWAYS_SOFTWARE=1 MUJOCO_GL=glfw OPENBLAS_NUM_THREADS=1 \
+  uv run --python 3.12 --no-project --with 'mujoco==3.3.7' --with 'opencv-python<5' \
+  --with shapely --with scipy --with pillow python -m arm_control.pusht_mujoco_rules \
+  --max-pushes 20 --gif /tmp/DeepArm-PushT-Five-Scenes.gif --report /tmp/DeepArm-PushT-Five-Scenes.json
+```
+
+可复用的规则在 `arm_control/pusht_rules.py`，输入为标定相机估计的物块位姿、任务目标、T 块轮廓和工作空间参数，输出为接触与推程。迁移时应标定相机、桌面坐标和推杆，接入真机运动/接触反馈并重新检查遮挡、限位、速度与摩擦；尚未做真机验证，也不把空桌实验外推到任意物体或带障碍现场。

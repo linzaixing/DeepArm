@@ -21,7 +21,7 @@
  *
  * ⚠️ 关节名映射：快照 `joints[].name` 是中文显示名（“ID1 底座回转”），**不是**
  *    URDF 关节名；URDF 关节名是 first_joint…fifth_joint，故这里按 **ID→关节名** 映射。
- *    ID6（夹爪）在本 URDF 里没有对应关节（jaw.stl 已并入 fifth_Link），不参与渲染。
+ *    ID6 的轴、曲柄连杆和滑轨状态由 `st.gripper.model_joints` 单独传入。
  */
 (function () {
   "use strict";
@@ -56,6 +56,7 @@
 
   var ready = false;            // URDF + mesh 全部就绪
   var pendingJoints = null;     // 未就绪时暂存最新一帧 joints
+  var pendingGripper = null;
   var target = {};              // 关节名 → 目标角（rad，来自快照）
   var current = {};             // 关节名 → 当前显示角（平滑插值）
   var haveMapping = false;      // 最近一帧是否拿到有效 q（缺 sign/m0 时为 false）
@@ -105,13 +106,17 @@
       for (var v = 0; v < visEls.length; v++) {
         var ve = visEls[v];
         var geo = ve.querySelector(":scope > geometry > mesh");
-        if (!geo) continue;   // 无 mesh（如 tool_tcp）——渲染不显示
+        var box = ve.querySelector(":scope > geometry > box");
+        var cyl = ve.querySelector(":scope > geometry > cylinder");
+        if (!geo && !box && !cyl) continue;
         var o = ve.querySelector(":scope > origin");
         var c = ve.querySelector(":scope > material > color");
         visuals.push({
           xyz: vec3(o && o.getAttribute("xyz"), 0),
           rpy: vec3(o && o.getAttribute("rpy"), 0),
-          file: geo.getAttribute("filename"),
+          file: geo && geo.getAttribute("filename"),
+          size: box && vec3(box.getAttribute("size"), 0),
+          cylinder: cyl && [Number(cyl.getAttribute("radius")), Number(cyl.getAttribute("length"))],
           color: c ? vec3(c.getAttribute("rgba"), 1) : null
         });
       }
@@ -214,22 +219,29 @@
       jg.matrixAutoUpdate = false;
       jg.matrix.copy(composeMatrix(jt.xyz, jt.rpy));
       var rg = new THREE.Group();
+      rg.name = jt.child;
       jg.add(rg);
       var parent = linkNodes[jt.parent];
       if (!parent) continue;   // 拓扑异常：跳过
       parent.add(jg);
       linkNodes[jt.child] = rg;
-      jointNodes[jt.name] = { node: rg, axis: new THREE.Vector3(jt.axis[0], jt.axis[1], jt.axis[2]).normalize() };
+      jointNodes[jt.name] = Object.assign({}, jt, {
+        node: rg, axis: new THREE.Vector3(jt.axis[0], jt.axis[1], jt.axis[2]).normalize()
+      });
       target[jt.name] = 0;
       current[jt.name] = 0;
     }
 
-    // link 视觉体（可多个：fifth_Link = 本体 + jaw）
+    // Each link may have any number of visual geometries.
     Object.keys(urdf.links).forEach(function (lname) {
       var linkNode = linkNodes[lname];
       if (!linkNode) return;
       urdf.links[lname].visuals.forEach(function (vis) {
-        var geo = geoms[vis.file];
+        var geo = vis.size ? new THREE.BoxGeometry(...vis.size) : geoms[vis.file];
+        if (vis.cylinder) {
+          var [radius, length] = vis.cylinder;
+          geo = new THREE.CylinderGeometry(radius, radius, length, 24).rotateX(Math.PI / 2);
+        }
         if (!geo) return;
         var col = vis.color || [0.7, 0.7, 0.7, 1];
         var mat = new THREE.MeshStandardMaterial({
@@ -334,7 +346,11 @@
       var t = target[name] || 0;
       current[name] += (t - current[name]) * k;
       var jn = jointNodes[name];
-      jn.node.quaternion.setFromAxisAngle(jn.axis, current[name]);
+      if (jn.type === "prismatic") {
+        jn.node.position.copy(jn.axis).multiplyScalar(current[name]);
+      } else if (jn.type !== "fixed") {
+        jn.node.quaternion.setFromAxisAngle(jn.axis, current[name]);
+      }
     });
     renderer.render(scene, camera);
   }
@@ -342,13 +358,18 @@
   // ==================================================================
   // 状态同步（被 app.js 调用）
   // ==================================================================
-  function update(joints, connected) {
+  function update(joints, connected, gripper) {
     connectedNow = connected !== false ? !!connected : connectedNow;
-    if (!ready) { pendingJoints = joints; pendingConnected = connectedNow; return; }
-    applyJoints(joints);
+    if (!ready) {
+      pendingJoints = joints;
+      pendingGripper = gripper;
+      pendingConnected = connectedNow;
+      return;
+    }
+    applyJoints(joints, gripper);
   }
 
-  function applyJoints(joints) {
+  function applyJoints(joints, gripper) {
     var n = 0;
     for (var i = 0; i < joints.length; i++) {
       var j = joints[i];
@@ -359,6 +380,12 @@
         n++;
       }
     }
+    Object.keys(jointNodes).forEach(function (name) {
+      if (name !== "sim_gripper" && !name.startsWith("gripper_")) return;
+      var value = gripper && gripper.model_joints && gripper.model_joints[name];
+      if (!connectedNow) target[name] = 0;
+      else if (Number.isFinite(value)) target[name] = value;
+    });
     haveMapping = n > 0;
     if (n > 0) lastSyncAt = Date.now();
     updateBadge();
@@ -414,7 +441,7 @@
         // 去重后并行加载所有 mesh
         var files = {};
         Object.keys(urdf.links).forEach(function (l) {
-          urdf.links[l].visuals.forEach(function (v) { files[v.file] = true; });
+          urdf.links[l].visuals.forEach(function (v) { if (v.file) files[v.file] = true; });
         });
         return Promise.all(Object.keys(files).map(function (f) {
           return loadMesh("/urdf/" + f).then(function (g) { return [f, g]; })
@@ -433,7 +460,11 @@
         ready = true;
         if (hintEl) hintEl.hidden = true;
         connectedNow = pendingConnected;
-        if (pendingJoints) { applyJoints(pendingJoints); pendingJoints = null; }
+        if (pendingJoints) {
+          applyJoints(pendingJoints, pendingGripper);
+          pendingJoints = null;
+          pendingGripper = null;
+        }
         else updateBadge();
         animate();
       })

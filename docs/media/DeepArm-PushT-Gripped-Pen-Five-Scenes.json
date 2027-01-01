@@ -1,0 +1,2205 @@
+[
+  {
+    "case": "01 / Diagonal transfer",
+    "start_pose": [
+      -0.058,
+      -0.429,
+      -0.2
+    ],
+    "goal_pose": [
+      0.039,
+      -0.376,
+      0.3
+    ],
+    "initial_overlap": 0.0,
+    "final_overlap": 0.997176114691444,
+    "passed_95": true,
+    "passed_99": true,
+    "simulation_seconds": 56.9200000000236,
+    "camera_final_overlap": 0.997229424158046,
+    "bilateral_pen_contact_ticks": 28040,
+    "pen_tip_peak_slip_mm": 1.7771504434235417,
+    "completed_pushes": 9,
+    "stop_reason": "camera overlap threshold",
+    "steps": [
+      {
+        "rule": [
+          1,
+          0.29,
+          0.28,
+          0.044
+        ],
+        "observation_before": [
+          -0.058028433524785,
+          -0.42899802680606136,
+          -0.19944361121445497
+        ],
+        "observation_after": [
+          -0.027800054332513535,
+          -0.42167640523971195,
+          0.2855108230801413
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.0,
+        "final_overlap": 0.011625833103179316,
+        "success": false,
+        "tip_contact_steps": 302,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 4.273999999999751,
+        "block_translation_m": 0.031062523078666606,
+        "block_rotation_deg": 27.827360726786868,
+        "max_joint_motion_rad": 0.9591127037177124,
+        "peak_tip_tracking_error_m": 0.008793397117198827,
+        "peak_contact_phase_tracking_error_m": 0.005254438130278203,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 7.959999999999345,
+        "initial_pose": [
+          -0.05799947142243043,
+          -0.4289973924449858,
+          -0.20000000000000018
+        ],
+        "final_pose": [
+          -0.027815565386227984,
+          -0.42166171548846726,
+          0.28567906682259286
+        ]
+      },
+      {
+        "rule": [
+          1,
+          0.14,
+          0.28,
+          0.044
+        ],
+        "observation_before": [
+          -0.027800054332513535,
+          -0.42167640523971195,
+          0.2855108230801413
+        ],
+        "observation_after": [
+          0.006082160888013719,
+          -0.39516908192716055,
+          0.3830969804046187
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.011625833103179316,
+        "final_overlap": 0.33351618775530784,
+        "success": false,
+        "tip_contact_steps": 303,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 10.388000000000138,
+        "block_translation_m": 0.042974963689458405,
+        "block_rotation_deg": 5.586490962175617,
+        "max_joint_motion_rad": 0.9196926251732445,
+        "peak_tip_tracking_error_m": 0.008343900728367937,
+        "peak_contact_phase_tracking_error_m": 0.005198533039523474,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 14.080000000001371,
+        "initial_pose": [
+          -0.027815565386227984,
+          -0.42166171548846726,
+          0.28567906682259286
+        ],
+        "final_pose": [
+          0.0060455905717064886,
+          -0.3951991075046969,
+          0.3831817277454634
+        ]
+      },
+      {
+        "rule": [
+          1,
+          0.14,
+          0.28,
+          0.03
+        ],
+        "observation_before": [
+          0.006082160888013719,
+          -0.39516908192716055,
+          0.3830969804046187
+        ],
+        "observation_after": [
+          0.028709829366561603,
+          -0.37611833656586124,
+          0.4201257237567415
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.33351618775530784,
+        "final_overlap": 0.802112579702881,
+        "success": false,
+        "tip_contact_steps": 293,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 16.566000000001697,
+        "block_translation_m": 0.02962981460002554,
+        "block_rotation_deg": 2.073222822360911,
+        "max_joint_motion_rad": 0.9310434802510114,
+        "peak_tip_tracking_error_m": 0.009452554208692789,
+        "peak_contact_phase_tracking_error_m": 0.005116044691820303,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 20.199999999999683,
+        "initial_pose": [
+          0.0060455905717064886,
+          -0.3951991075046969,
+          0.3831817277454634
+        ],
+        "final_pose": [
+          0.028697727425182732,
+          -0.37609919626921545,
+          0.4193662921231508
+        ]
+      },
+      {
+        "rule": [
+          7,
+          0.14,
+          -0.28,
+          0.012
+        ],
+        "observation_before": [
+          0.028709829366561603,
+          -0.37611833656586124,
+          0.4201257237567415
+        ],
+        "observation_after": [
+          0.03891298638384158,
+          -0.3710174496492452,
+          0.34253072291196446
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.802112579702881,
+        "final_overlap": 0.838042695483813,
+        "success": false,
+        "tip_contact_steps": 205,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 22.845999999998217,
+        "block_translation_m": 0.011388123436752608,
+        "block_rotation_deg": -4.396265982231522,
+        "max_joint_motion_rad": 0.8342278840112047,
+        "peak_tip_tracking_error_m": 0.010994405914761586,
+        "peak_contact_phase_tracking_error_m": 0.005130691006805661,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 26.31999999999629,
+        "initial_pose": [
+          0.028697727425182732,
+          -0.37609919626921545,
+          0.4193662921231508
+        ],
+        "final_pose": [
+          0.03889171797439538,
+          -0.3710225918830852,
+          0.3426369759397882
+        ]
+      },
+      {
+        "rule": [
+          6,
+          0.29,
+          -0.28,
+          0.007
+        ],
+        "observation_before": [
+          0.03891298638384158,
+          -0.3710174496492452,
+          0.34253072291196446
+        ],
+        "observation_after": [
+          0.041110155558701116,
+          -0.37524874951618703,
+          0.2627234861493778
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.838042695483813,
+        "final_overlap": 0.9560100748482984,
+        "success": false,
+        "tip_contact_steps": 159,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 29.051999999994777,
+        "block_translation_m": 0.004730166633785031,
+        "block_rotation_deg": -4.512105089173036,
+        "max_joint_motion_rad": 0.9271961549169818,
+        "peak_tip_tracking_error_m": 0.013941807758055081,
+        "peak_contact_phase_tracking_error_m": 0.005157693569148563,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 32.43999999999368,
+        "initial_pose": [
+          0.03889171797439538,
+          -0.3710225918830852,
+          0.3426369759397882
+        ],
+        "final_pose": [
+          0.04098541437876317,
+          -0.3752641613744068,
+          0.2638858859377264
+        ]
+      },
+      {
+        "rule": [
+          5,
+          0.86,
+          0.0,
+          0.0022
+        ],
+        "observation_before": [
+          0.041110155558701116,
+          -0.37524874951618703,
+          0.2627234861493778
+        ],
+        "observation_after": [
+          0.03938871981312637,
+          -0.3759401373079024,
+          0.28268771387784847
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9560100748482984,
+        "final_overlap": 0.9806563905547352,
+        "success": false,
+        "tip_contact_steps": 103,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 35.32799999999721,
+        "block_translation_m": 0.0018221318088273255,
+        "block_rotation_deg": 1.0915728142987102,
+        "max_joint_motion_rad": 0.8157811445562995,
+        "peak_tip_tracking_error_m": 0.013247277914377041,
+        "peak_contact_phase_tracking_error_m": 0.005144279835475525,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 38.56000000000116,
+        "initial_pose": [
+          0.04098541437876317,
+          -0.3752641613744068,
+          0.2638858859377264
+        ],
+        "final_pose": [
+          0.039298529144417206,
+          -0.3759530608844124,
+          0.2829374255724995
+        ]
+      },
+      {
+        "rule": [
+          4,
+          0.86,
+          0.28,
+          0.0012
+        ],
+        "observation_before": [
+          0.03938871981312637,
+          -0.3759401373079024,
+          0.28268771387784847
+        ],
+        "observation_after": [
+          0.03890720597209391,
+          -0.3754518312312338,
+          0.29643850700299024
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9806563905547352,
+        "final_overlap": 0.9854906124695965,
+        "success": false,
+        "tip_contact_steps": 95,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 41.48800000000474,
+        "block_translation_m": 0.000648788193582277,
+        "block_rotation_deg": 0.8241717665647746,
+        "max_joint_motion_rad": 0.7474381615737453,
+        "peak_tip_tracking_error_m": 0.009731667937066648,
+        "peak_contact_phase_tracking_error_m": 0.00512599941908183,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 44.68000000000864,
+        "initial_pose": [
+          0.039298529144417206,
+          -0.3759530608844124,
+          0.2829374255724995
+        ],
+        "final_pose": [
+          0.03889029049095165,
+          -0.3754488116187229,
+          0.29732193650103295
+        ]
+      },
+      {
+        "rule": [
+          6,
+          0.5,
+          -0.28,
+          0.0006
+        ],
+        "observation_before": [
+          0.03890720597209391,
+          -0.3754518312312338,
+          0.29643850700299024
+        ],
+        "observation_after": [
+          0.03899689597329561,
+          -0.3757087734784347,
+          0.29677286646037376
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9854906124695965,
+        "final_overlap": 0.9929487542511904,
+        "success": true,
+        "tip_contact_steps": 53,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 47.670000000012294,
+        "block_translation_m": 0.00029900645782547115,
+        "block_rotation_deg": 0.0381616400807043,
+        "max_joint_motion_rad": 0.9046743924496824,
+        "peak_tip_tracking_error_m": 0.013007372145593587,
+        "peak_contact_phase_tracking_error_m": 0.005154187360181708,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 50.80000000001612,
+        "initial_pose": [
+          0.03889029049095165,
+          -0.3754488116187229,
+          0.29732193650103295
+        ],
+        "final_pose": [
+          0.038983675072857174,
+          -0.3757328612300299,
+          0.29798798276840227
+        ]
+      },
+      {
+        "rule": [
+          6,
+          0.86,
+          0.0,
+          0.0006
+        ],
+        "observation_before": [
+          0.03899689597329561,
+          -0.3757087734784347,
+          0.29677286646037376
+        ],
+        "observation_after": [
+          0.03898303756251605,
+          -0.375913749301038,
+          0.30083596084794556
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9929487542511904,
+        "final_overlap": 0.997176114691444,
+        "success": true,
+        "tip_contact_steps": 38,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 53.800000000019786,
+        "block_translation_m": 0.0001898676615216603,
+        "block_rotation_deg": 0.17671362456580633,
+        "max_joint_motion_rad": 0.8718743128641092,
+        "peak_tip_tracking_error_m": 0.012552428370643048,
+        "peak_contact_phase_tracking_error_m": 0.0051499019128486145,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 56.9200000000236,
+        "initial_pose": [
+          0.038983675072857174,
+          -0.3757328612300299,
+          0.29798798276840227
+        ],
+        "final_pose": [
+          0.03899659262805782,
+          -0.3759222889620528,
+          0.3010722173502087
+        ]
+      }
+    ],
+    "observation_errors": [
+      [
+        2.136308917182582e-05,
+        0.00016824374245155704
+      ],
+      [
+        4.731726261314883e-05,
+        8.474734084468194e-05
+      ],
+      [
+        2.264526309907999e-05,
+        0.0007594316335907125
+      ],
+      [
+        2.188122046952418e-05,
+        0.0001062530278237439
+      ],
+      [
+        0.00012568964693282253,
+        0.0011623997883485893
+      ],
+      [
+        9.111188480113689e-05,
+        0.0002497116946510447
+      ],
+      [
+        1.718288572942345e-05,
+        0.0008834294980427093
+      ],
+      [
+        2.7477481422371777e-05,
+        0.0012151163080285077
+      ],
+      [
+        1.6020786874860923e-05,
+        0.00023625650226316575
+      ]
+    ]
+  },
+  {
+    "case": "02 / Clockwise reorientation",
+    "start_pose": [
+      0.063,
+      -0.36,
+      1.12
+    ],
+    "goal_pose": [
+      -0.037,
+      -0.436,
+      0.13
+    ],
+    "initial_overlap": 0.0,
+    "final_overlap": 0.9940128900599522,
+    "passed_95": true,
+    "passed_99": true,
+    "simulation_seconds": 44.68000000000864,
+    "camera_final_overlap": 0.9940197806505602,
+    "bilateral_pen_contact_ticks": 21920,
+    "pen_tip_peak_slip_mm": 1.7082256804359184,
+    "completed_pushes": 7,
+    "stop_reason": "camera overlap threshold",
+    "steps": [
+      {
+        "rule": [
+          3,
+          0.71,
+          -0.28,
+          0.044
+        ],
+        "observation_before": [
+          0.06300646317528567,
+          -0.35998989179722146,
+          1.1200717863918093
+        ],
+        "observation_after": [
+          0.03656836937624332,
+          -0.3897601346042123,
+          0.9919728826537704
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.0,
+        "final_overlap": 0.08949722555111331,
+        "success": false,
+        "tip_contact_steps": 303,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 4.2719999999997516,
+        "block_translation_m": 0.03987107775117994,
+        "block_rotation_deg": -7.2604181093764435,
+        "max_joint_motion_rad": 1.2637487795032698,
+        "peak_tip_tracking_error_m": 0.02229609396391783,
+        "peak_contact_phase_tracking_error_m": 0.005222906873853,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 7.959999999999345,
+        "initial_pose": [
+          0.06299760520206016,
+          -0.3599988408277836,
+          1.1200000000000006
+        ],
+        "final_pose": [
+          0.0365011075111708,
+          -0.3897921026693029,
+          0.9932817989199598
+        ]
+      },
+      {
+        "rule": [
+          3,
+          0.71,
+          -0.28,
+          0.044
+        ],
+        "observation_before": [
+          0.03656836937624332,
+          -0.3897601346042123,
+          0.9919728826537704
+        ],
+        "observation_after": [
+          0.00904893512741442,
+          -0.41815015154611385,
+          0.8670456378692246
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.08949722555111331,
+        "final_overlap": 0.25717856614997325,
+        "success": false,
+        "tip_contact_steps": 294,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 10.39400000000014,
+        "block_translation_m": 0.03946140413614586,
+        "block_rotation_deg": -7.266868214715787,
+        "max_joint_motion_rad": 0.7133269041568807,
+        "peak_tip_tracking_error_m": 0.009386088322114416,
+        "peak_contact_phase_tracking_error_m": 0.0052316133188185674,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 14.080000000001371,
+        "initial_pose": [
+          0.0365011075111708,
+          -0.3897921026693029,
+          0.9932817989199598
+        ],
+        "final_pose": [
+          0.009015218377391327,
+          -0.41810691001319655,
+          0.8664510222646471
+        ]
+      },
+      {
+        "rule": [
+          3,
+          0.71,
+          -0.28,
+          0.044
+        ],
+        "observation_before": [
+          0.00904893512741442,
+          -0.41815015154611385,
+          0.8670456378692246
+        ],
+        "observation_after": [
+          -0.0204481414612377,
+          -0.446591928282835,
+          0.8104970826563062
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.25717856614997325,
+        "final_overlap": 0.3822731912868441,
+        "success": false,
+        "tip_contact_steps": 301,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 16.514000000001726,
+        "block_translation_m": 0.04098283136827632,
+        "block_rotation_deg": -3.1771422432250342,
+        "max_joint_motion_rad": 0.7397843760855496,
+        "peak_tip_tracking_error_m": 0.009040732535385143,
+        "peak_contact_phase_tracking_error_m": 0.0052413459300718794,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 20.199999999999683,
+        "initial_pose": [
+          0.009015218377391327,
+          -0.41810691001319655,
+          0.8664510222646471
+        ],
+        "final_pose": [
+          -0.020483395527670926,
+          -0.4465572921660015,
+          0.8109994293161717
+        ]
+      },
+      {
+        "rule": [
+          0,
+          0.5,
+          0.28,
+          0.044
+        ],
+        "observation_before": [
+          -0.0204481414612377,
+          -0.446591928282835,
+          0.8104970826563062
+        ],
+        "observation_after": [
+          -0.028584832012388393,
+          -0.42981468953704366,
+          0.3371351682806035
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.3822731912868441,
+        "final_overlap": 0.5851993238902922,
+        "success": false,
+        "tip_contact_steps": 262,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 22.633999999998334,
+        "block_translation_m": 0.018654053227077368,
+        "block_rotation_deg": -27.13765866463724,
+        "max_joint_motion_rad": 0.677989364761604,
+        "peak_tip_tracking_error_m": 0.0071765029245543215,
+        "peak_contact_phase_tracking_error_m": 0.0051783536625423544,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 26.31999999999629,
+        "initial_pose": [
+          -0.020483395527670926,
+          -0.4465572921660015,
+          0.8109994293161717
+        ],
+        "final_pose": [
+          -0.028615112194110108,
+          -0.4297689365033587,
+          0.3373579343358843
+        ]
+      },
+      {
+        "rule": [
+          3,
+          0.71,
+          0.28,
+          0.02
+        ],
+        "observation_before": [
+          -0.028584832012388393,
+          -0.42981468953704366,
+          0.3371351682806035
+        ],
+        "observation_after": [
+          -0.03967711268610841,
+          -0.43704260934325284,
+          0.13904149284545514
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.5851993238902922,
+        "final_overlap": 0.9373274685041083,
+        "success": false,
+        "tip_contact_steps": 266,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 28.879999999994872,
+        "block_translation_m": 0.013219141348043553,
+        "block_rotation_deg": -11.373137731774126,
+        "max_joint_motion_rad": 0.9513906056666289,
+        "peak_tip_tracking_error_m": 0.011039991243397723,
+        "peak_contact_phase_tracking_error_m": 0.005113172176003476,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 32.43999999999368,
+        "initial_pose": [
+          -0.028615112194110108,
+          -0.4297689365033587,
+          0.3373579343358843
+        ],
+        "final_pose": [
+          -0.039667791057467185,
+          -0.4370204182776621,
+          0.1388592346336261
+        ]
+      },
+      {
+        "rule": [
+          1,
+          0.14,
+          0.28,
+          0.0022
+        ],
+        "observation_before": [
+          -0.03967711268610841,
+          -0.43704260934325284,
+          0.13904149284545514
+        ],
+        "observation_after": [
+          -0.037638964904112754,
+          -0.43594363291074445,
+          0.1396666931971489
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9373274685041083,
+        "final_overlap": 0.9860310277134141,
+        "success": false,
+        "tip_contact_steps": 127,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 35.305999999997184,
+        "block_translation_m": 0.002300247271574224,
+        "block_rotation_deg": 0.08876812028631395,
+        "max_joint_motion_rad": 0.7714091897727604,
+        "peak_tip_tracking_error_m": 0.008311960965982933,
+        "peak_contact_phase_tracking_error_m": 0.005098929595795563,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 38.56000000000116,
+        "initial_pose": [
+          -0.039667791057467185,
+          -0.4370204182776621,
+          0.1388592346336261
+        ],
+        "final_pose": [
+          -0.037659497765104,
+          -0.435898858844447,
+          0.14040853060342864
+        ]
+      },
+      {
+        "rule": [
+          7,
+          0.14,
+          0.0,
+          0.0006
+        ],
+        "observation_before": [
+          -0.037638964904112754,
+          -0.43594363291074445,
+          0.1396666931971489
+        ],
+        "observation_after": [
+          -0.03700332312917582,
+          -0.43582291294405856,
+          0.13229933665586588
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9860310277134141,
+        "final_overlap": 0.9940128900599522,
+        "success": true,
+        "tip_contact_steps": 65,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 41.53200000000479,
+        "block_translation_m": 0.0006611691061593096,
+        "block_rotation_deg": -0.46115013469396593,
+        "max_joint_motion_rad": 0.8786801642153654,
+        "peak_tip_tracking_error_m": 0.011640722707340416,
+        "peak_contact_phase_tracking_error_m": 0.005107468788887931,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 44.68000000000864,
+        "initial_pose": [
+          -0.037659497765104,
+          -0.435898858844447,
+          0.14040853060342864
+        ],
+        "final_pose": [
+          -0.03700251645535987,
+          -0.435824561162206,
+          0.1323599424070036
+        ]
+      }
+    ],
+    "observation_errors": [
+      [
+        7.44722477079228e-05,
+        0.0013089162661894527
+      ],
+      [
+        5.4832922602731286e-05,
+        0.0005946156045775197
+      ],
+      [
+        4.9421754211920626e-05,
+        0.0005023466598655935
+      ],
+      [
+        5.486555838118359e-05,
+        0.00022276605528076532
+      ],
+      [
+        2.4069402829697584e-05,
+        0.000182258211829045
+      ],
+      [
+        4.925764299368356e-05,
+        0.000741837406279755
+      ],
+      [
+        1.8350328898902162e-06,
+        6.0605751137726704e-05
+      ]
+    ]
+  },
+  {
+    "case": "03 / Counter-clockwise turn",
+    "start_pose": [
+      -0.072,
+      -0.408,
+      -0.92
+    ],
+    "goal_pose": [
+      0.016,
+      -0.383,
+      0.32
+    ],
+    "initial_overlap": 0.0,
+    "final_overlap": 0.9951801654989331,
+    "passed_95": true,
+    "passed_99": true,
+    "simulation_seconds": 69.16000000002022,
+    "camera_final_overlap": 0.9951039496405127,
+    "bilateral_pen_contact_ticks": 34160,
+    "pen_tip_peak_slip_mm": 2.4155608015015853,
+    "completed_pushes": 11,
+    "stop_reason": "camera overlap threshold",
+    "steps": [
+      {
+        "rule": [
+          2,
+          0.29,
+          -0.28,
+          0.044
+        ],
+        "observation_before": [
+          -0.07200804241061545,
+          -0.40800732117887106,
+          -0.9205194450698714
+        ],
+        "observation_after": [
+          -0.04270733936265953,
+          -0.3782556646226911,
+          -0.7802181228700297
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.0,
+        "final_overlap": 0.14837746881024047,
+        "success": false,
+        "tip_contact_steps": 301,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 4.2719999999997516,
+        "block_translation_m": 0.041781285694223395,
+        "block_rotation_deg": 7.810128186977502,
+        "max_joint_motion_rad": 0.9675296460483521,
+        "peak_tip_tracking_error_m": 0.008998691649774243,
+        "peak_contact_phase_tracking_error_m": 0.005171851631252081,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 7.959999999999345,
+        "initial_pose": [
+          -0.071997883230547,
+          -0.4079983881611487,
+          -0.9199999999999989
+        ],
+        "final_pose": [
+          -0.04258238099019705,
+          -0.37832678452719787,
+          -0.7836875481344262
+        ]
+      },
+      {
+        "rule": [
+          1,
+          0.5,
+          0.28,
+          0.044
+        ],
+        "observation_before": [
+          -0.04270733936265953,
+          -0.3782556646226911,
+          -0.7802181228700297
+        ],
+        "observation_after": [
+          -0.017245614626130803,
+          -0.4005737255665967,
+          -0.5228979855411702
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.14837746881024047,
+        "final_overlap": 0.2876352268963764,
+        "success": false,
+        "tip_contact_steps": 291,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 10.39400000000014,
+        "block_translation_m": 0.033756699973391216,
+        "block_rotation_deg": 14.903388836674388,
+        "max_joint_motion_rad": 0.8999387814034568,
+        "peak_tip_tracking_error_m": 0.012111190499475169,
+        "peak_contact_phase_tracking_error_m": 0.005235222882010628,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 14.080000000001371,
+        "initial_pose": [
+          -0.04258238099019705,
+          -0.37832678452719787,
+          -0.7836875481344262
+        ],
+        "final_pose": [
+          -0.017223517653816682,
+          -0.4006077818877366,
+          -0.5235743432294907
+        ]
+      },
+      {
+        "rule": [
+          2,
+          0.71,
+          -0.28,
+          0.044
+        ],
+        "observation_before": [
+          -0.017245614626130803,
+          -0.4005737255665967,
+          -0.5228979855411702
+        ],
+        "observation_after": [
+          0.008416623552183826,
+          -0.3676146350777459,
+          -0.4297191279434887
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.2876352268963764,
+        "final_overlap": 0.37550897955269613,
+        "success": false,
+        "tip_contact_steps": 332,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 16.512000000001727,
+        "block_translation_m": 0.04179206828456118,
+        "block_rotation_deg": 5.357271118103284,
+        "max_joint_motion_rad": 0.5808840637991116,
+        "peak_tip_tracking_error_m": 0.007062397879369202,
+        "peak_contact_phase_tracking_error_m": 0.0051394959426146625,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 20.199999999999683,
+        "initial_pose": [
+          -0.017223517653816682,
+          -0.4006077818877366,
+          -0.5235743432294907
+        ],
+        "final_pose": [
+          0.008433696250811286,
+          -0.3676186269098717,
+          -0.4300723232965904
+        ]
+      },
+      {
+        "rule": [
+          1,
+          0.5,
+          -0.28,
+          0.044
+        ],
+        "observation_before": [
+          0.008416623552183826,
+          -0.3676146350777459,
+          -0.4297191279434887
+        ],
+        "observation_after": [
+          0.021994440193408876,
+          -0.3784774671062513,
+          0.06785078463114268
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.37550897955269613,
+        "final_overlap": 0.745402908401554,
+        "success": false,
+        "tip_contact_steps": 300,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 22.633999999998334,
+        "block_translation_m": 0.01734444519184995,
+        "block_rotation_deg": 28.50733769070143,
+        "max_joint_motion_rad": 0.8713118510400789,
+        "peak_tip_tracking_error_m": 0.011421719998973795,
+        "peak_contact_phase_tracking_error_m": 0.0052427073621995595,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 26.31999999999629,
+        "initial_pose": [
+          0.008433696250811286,
+          -0.3676186269098717,
+          -0.4300723232965904
+        ],
+        "final_pose": [
+          0.021956778733512358,
+          -0.37847938283103805,
+          0.06747458038402644
+        ]
+      },
+      {
+        "rule": [
+          6,
+          0.86,
+          -0.28,
+          0.02
+        ],
+        "observation_before": [
+          0.021994440193408876,
+          -0.3784774671062513,
+          0.06785078463114268
+        ],
+        "observation_after": [
+          0.02037919804104238,
+          -0.3894710852015616,
+          0.2523338291172027
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.745402908401554,
+        "final_overlap": 0.8002064574949657,
+        "success": false,
+        "tip_contact_steps": 223,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 28.879999999994872,
+        "block_translation_m": 0.011198956549122896,
+        "block_rotation_deg": 10.70292492851321,
+        "max_joint_motion_rad": 0.8537449864327032,
+        "peak_tip_tracking_error_m": 0.01219790710536349,
+        "peak_contact_phase_tracking_error_m": 0.005152735636546929,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 32.43999999999368,
+        "initial_pose": [
+          0.021956778733512358,
+          -0.37847938283103805,
+          0.06747458038402644
+        ],
+        "final_pose": [
+          0.020299402804180765,
+          -0.389555019734531,
+          0.2542758599803607
+        ]
+      },
+      {
+        "rule": [
+          2,
+          0.86,
+          0.0,
+          0.007
+        ],
+        "observation_before": [
+          0.02037919804104238,
+          -0.3894710852015616,
+          0.2523338291172027
+        ],
+        "observation_after": [
+          0.016193470833034795,
+          -0.38377561461384796,
+          0.29315222290960014
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.8002064574949657,
+        "final_overlap": 0.9586727745629118,
+        "success": false,
+        "tip_contact_steps": 198,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 35.167999999997015,
+        "block_translation_m": 0.007120517195464654,
+        "block_rotation_deg": 2.2540080013254156,
+        "max_joint_motion_rad": 0.5095517075179968,
+        "peak_tip_tracking_error_m": 0.0070788774125425565,
+        "peak_contact_phase_tracking_error_m": 0.005092730833261059,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 38.56000000000116,
+        "initial_pose": [
+          0.020299402804180765,
+          -0.389555019734531,
+          0.2542758599803607
+        ],
+        "final_pose": [
+          0.016105911887865476,
+          -0.3838003347678548,
+          0.2936157209697859
+        ]
+      },
+      {
+        "rule": [
+          4,
+          0.86,
+          -0.28,
+          0.0022
+        ],
+        "observation_before": [
+          0.016193470833034795,
+          -0.38377561461384796,
+          0.29315222290960014
+        ],
+        "observation_after": [
+          0.015769054856597405,
+          -0.38287897325833686,
+          0.3181634630762016
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9586727745629118,
+        "final_overlap": 0.9894534688525215,
+        "success": false,
+        "tip_contact_steps": 112,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 41.43400000000467,
+        "block_translation_m": 0.0009474875227395573,
+        "block_rotation_deg": 1.5259467350306373,
+        "max_joint_motion_rad": 0.8031632145894461,
+        "peak_tip_tracking_error_m": 0.009696306815975702,
+        "peak_contact_phase_tracking_error_m": 0.005124825407263488,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 44.68000000000864,
+        "initial_pose": [
+          0.016105911887865476,
+          -0.3838003347678548,
+          0.2936157209697859
+        ],
+        "final_pose": [
+          0.015569829904620703,
+          -0.38301908659154493,
+          0.320248515706128
+        ]
+      },
+      {
+        "rule": [
+          1,
+          0.86,
+          -0.28,
+          0.0006
+        ],
+        "observation_before": [
+          0.015769054856597405,
+          -0.38287897325833686,
+          0.3181634630762016
+        ],
+        "observation_after": [
+          0.01569775976986638,
+          -0.38301218813719395,
+          0.327007480294013
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9894534688525215,
+        "final_overlap": 0.9910954316729702,
+        "success": true,
+        "tip_contact_steps": 58,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 47.646000000012265,
+        "block_translation_m": 0.00020369965242925057,
+        "block_rotation_deg": 0.4425546780490703,
+        "max_joint_motion_rad": 0.574285399769492,
+        "peak_tip_tracking_error_m": 0.007068505567850904,
+        "peak_contact_phase_tracking_error_m": 0.005107337384530782,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 50.80000000001612,
+        "initial_pose": [
+          0.015569829904620703,
+          -0.38301908659154493,
+          0.320248515706128
+        ],
+        "final_pose": [
+          0.015772267919683867,
+          -0.3829964503715185,
+          0.32797255195818775
+        ]
+      },
+      {
+        "rule": [
+          6,
+          0.14,
+          0.28,
+          0.0006
+        ],
+        "observation_before": [
+          0.01569775976986638,
+          -0.38301218813719395,
+          0.327007480294013
+        ],
+        "observation_after": [
+          0.01574544708617259,
+          -0.38324699513725974,
+          0.3256785345331105
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9910954316729702,
+        "final_overlap": 0.9946213251149396,
+        "success": true,
+        "tip_contact_steps": 44,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 53.784000000019766,
+        "block_translation_m": 0.00022689503932547028,
+        "block_rotation_deg": -0.22853422563409917,
+        "max_joint_motion_rad": 0.9339313749034776,
+        "peak_tip_tracking_error_m": 0.013708016967928473,
+        "peak_contact_phase_tracking_error_m": 0.005154767446113634,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 56.9200000000236,
+        "initial_pose": [
+          0.015772267919683867,
+          -0.3829964503715185,
+          0.32797255195818775
+        ],
+        "final_pose": [
+          0.01591298211459759,
+          -0.3831744415910219,
+          0.3239838772673771
+        ]
+      },
+      {
+        "rule": [
+          7,
+          0.14,
+          0.28,
+          0.0006
+        ],
+        "observation_before": [
+          0.01574544708617259,
+          -0.38324699513725974,
+          0.3256785345331105
+        ],
+        "observation_after": [
+          0.016205763310087433,
+          -0.3830541621002142,
+          0.32293810070824974
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9946213251149396,
+        "final_overlap": 0.9934635782074038,
+        "success": true,
+        "tip_contact_steps": 44,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 59.936000000027285,
+        "block_translation_m": 0.0003531640363727842,
+        "block_rotation_deg": -0.26316716180373834,
+        "max_joint_motion_rad": 0.7610416913109334,
+        "peak_tip_tracking_error_m": 0.01035356463203725,
+        "peak_contact_phase_tracking_error_m": 0.0051263839408350505,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 63.04000000003108,
+        "initial_pose": [
+          0.01591298211459759,
+          -0.3831744415910219,
+          0.3239838772673771
+        ],
+        "final_pose": [
+          0.016241234947595898,
+          -0.38304415377802425,
+          0.3193907438107732
+        ]
+      },
+      {
+        "rule": [
+          3,
+          0.14,
+          -0.28,
+          0.0006
+        ],
+        "observation_before": [
+          0.016205763310087433,
+          -0.3830541621002142,
+          0.32293810070824974
+        ],
+        "observation_after": [
+          0.016118051339542878,
+          -0.38307630617520755,
+          0.3161949861816697
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9934635782074038,
+        "final_overlap": 0.9951801654989331,
+        "success": true,
+        "tip_contact_steps": 39,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 66.05600000002745,
+        "block_translation_m": 0.00011399978073551398,
+        "block_rotation_deg": -0.1674252991395978,
+        "max_joint_motion_rad": 0.6085611147639403,
+        "peak_tip_tracking_error_m": 0.007824786546356335,
+        "peak_contact_phase_tracking_error_m": 0.005111246907539492,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 69.16000000002022,
+        "initial_pose": [
+          0.016241234947595898,
+          -0.38304415377802425,
+          0.3193907438107732
+        ],
+        "final_pose": [
+          0.016135740159778023,
+          -0.38308736025613815,
+          0.3164686210896508
+        ]
+      }
+    ],
+    "observation_errors": [
+      [
+        0.0001437798166138824,
+        0.0034694252643965307
+      ],
+      [
+        4.059691115140185e-05,
+        0.000676357688320528
+      ],
+      [
+        1.7533161784018883e-05,
+        0.00035319535310168737
+      ],
+      [
+        3.771015198849778e-05,
+        0.00037620424711623524
+      ],
+      [
+        0.0001158114227984104,
+        0.001942030863157973
+      ],
+      [
+        9.098161843628522e-05,
+        0.0004634980601857519
+      ],
+      [
+        0.00024356175322245218,
+        0.0020850526299264205
+      ],
+      [
+        7.615209555671835e-05,
+        0.0009650716641747548
+      ],
+      [
+        0.00018257054204075742,
+        0.0016946572657334236
+      ],
+      [
+        3.685652697406148e-05,
+        0.003547356897476539
+      ],
+      [
+        2.0858740770518195e-05,
+        0.0002736349079811018
+      ]
+    ]
+  },
+  {
+    "case": "04 / Far-to-near transfer",
+    "start_pose": [
+      0.073,
+      -0.463,
+      -0.36
+    ],
+    "goal_pose": [
+      -0.023,
+      -0.345,
+      0.47
+    ],
+    "initial_overlap": 0.0,
+    "final_overlap": 0.9969082878084154,
+    "passed_95": true,
+    "passed_99": true,
+    "simulation_seconds": 50.80000000001612,
+    "camera_final_overlap": 0.9974245294891266,
+    "bilateral_pen_contact_ticks": 24980,
+    "pen_tip_peak_slip_mm": 2.1269152459016185,
+    "completed_pushes": 8,
+    "stop_reason": "camera overlap threshold",
+    "steps": [
+      {
+        "rule": [
+          3,
+          0.86,
+          -0.28,
+          0.044
+        ],
+        "observation_before": [
+          0.0729872226023031,
+          -0.46299252379619266,
+          -0.35979619422870296
+        ],
+        "observation_after": [
+          0.03987466691316921,
+          -0.4357976553549942,
+          -0.4340683772471462
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.0,
+        "final_overlap": 0.04939821388094605,
+        "success": false,
+        "tip_contact_steps": 312,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 4.2719999999997516,
+        "block_translation_m": 0.04287843672439323,
+        "block_rotation_deg": -4.243871391328681,
+        "max_joint_motion_rad": 0.9057528839306954,
+        "peak_tip_tracking_error_m": 0.016310087776489693,
+        "peak_contact_phase_tracking_error_m": 0.00519178777538702,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 7.959999999999345,
+        "initial_pose": [
+          0.07300093725718644,
+          -0.4629975099625772,
+          -0.36000000000000015
+        ],
+        "final_pose": [
+          0.039864097924792646,
+          -0.43578519262305404,
+          -0.43406952880987837
+        ]
+      },
+      {
+        "rule": [
+          5,
+          0.14,
+          -0.28,
+          0.044
+        ],
+        "observation_before": [
+          0.03987466691316921,
+          -0.4357976553549942,
+          -0.4340683772471462
+        ],
+        "observation_after": [
+          0.005587549482115564,
+          -0.4075195491389615,
+          -0.36780766787918273
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.04939821388094605,
+        "final_overlap": 0.14652233987580576,
+        "success": false,
+        "tip_contact_steps": 281,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 10.39200000000014,
+        "block_translation_m": 0.04442256288049794,
+        "block_rotation_deg": 3.7760648625801725,
+        "max_joint_motion_rad": 1.0743096553235294,
+        "peak_tip_tracking_error_m": 0.009352436304127595,
+        "peak_contact_phase_tracking_error_m": 0.00517372395785779,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 14.080000000001371,
+        "initial_pose": [
+          0.039864097924792646,
+          -0.43578519262305404,
+          -0.43406952880987837
+        ],
+        "final_pose": [
+          0.0055962051105729075,
+          -0.4075172670722652,
+          -0.36816476418898714
+        ]
+      },
+      {
+        "rule": [
+          4,
+          0.29,
+          0.28,
+          0.044
+        ],
+        "observation_before": [
+          0.005587549482115564,
+          -0.4075195491389615,
+          -0.36780766787918273
+        ],
+        "observation_after": [
+          -8.068829778259514e-05,
+          -0.37550632023832187,
+          0.15337363977934143
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.14652233987580576,
+        "final_overlap": 0.32474235386272265,
+        "success": false,
+        "tip_contact_steps": 297,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 16.512000000001727,
+        "block_translation_m": 0.03250003772736035,
+        "block_rotation_deg": 29.873062967770448,
+        "max_joint_motion_rad": 1.0508281442805993,
+        "peak_tip_tracking_error_m": 0.009163883484593512,
+        "peak_contact_phase_tracking_error_m": 0.005121052631464416,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 20.199999999999683,
+        "initial_pose": [
+          0.0055962051105729075,
+          -0.4075172670722652,
+          -0.36816476418898714
+        ],
+        "final_pose": [
+          -0.00015281453830732643,
+          -0.37552975036095054,
+          0.15321854225419582
+        ]
+      },
+      {
+        "rule": [
+          4,
+          0.29,
+          0.28,
+          0.044
+        ],
+        "observation_before": [
+          -8.068829778259514e-05,
+          -0.37550632023832187,
+          0.15337363977934143
+        ],
+        "observation_after": [
+          -0.021855289617387887,
+          -0.35349057538651446,
+          0.7476365388405349
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.32474235386272265,
+        "final_overlap": 0.6699228814957223,
+        "success": false,
+        "tip_contact_steps": 283,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 22.629999999998336,
+        "block_translation_m": 0.03093150876365044,
+        "block_rotation_deg": 34.003455969774436,
+        "max_joint_motion_rad": 1.0090630516068089,
+        "peak_tip_tracking_error_m": 0.010459916586072699,
+        "peak_contact_phase_tracking_error_m": 0.00512621005558613,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 26.31999999999629,
+        "initial_pose": [
+          -0.00015281453830732643,
+          -0.37552975036095054,
+          0.15321854225419582
+        ],
+        "final_pose": [
+          -0.021847719860381767,
+          -0.35348231700779104,
+          0.7466908059836812
+        ]
+      },
+      {
+        "rule": [
+          0,
+          0.14,
+          0.0,
+          0.02
+        ],
+        "observation_before": [
+          -0.021855289617387887,
+          -0.35349057538651446,
+          0.7476365388405349
+        ],
+        "observation_after": [
+          -0.024663030990981247,
+          -0.34585678969022143,
+          0.49977331371698513
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.6699228814957223,
+        "final_overlap": 0.9608435358460715,
+        "success": false,
+        "tip_contact_steps": 232,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 28.877999999994874,
+        "block_translation_m": 0.008125689182222284,
+        "block_rotation_deg": -14.089471520194516,
+        "max_joint_motion_rad": 0.7450858163333778,
+        "peak_tip_tracking_error_m": 0.0079167345780239,
+        "peak_contact_phase_tracking_error_m": 0.005123425561273849,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 32.43999999999368,
+        "initial_pose": [
+          -0.021847719860381767,
+          -0.35348231700779104,
+          0.7466908059836812
+        ],
+        "final_pose": [
+          -0.02472419161336536,
+          -0.3458827949872708,
+          0.5007831380903162
+        ]
+      },
+      {
+        "rule": [
+          7,
+          0.14,
+          0.0,
+          0.0022
+        ],
+        "observation_before": [
+          -0.024663030990981247,
+          -0.34585678969022143,
+          0.49977331371698513
+        ],
+        "observation_after": [
+          -0.022860261312606194,
+          -0.3447689356538266,
+          0.4835425554575368
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9608435358460715,
+        "final_overlap": 0.9791697329997725,
+        "success": false,
+        "tip_contact_steps": 115,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 35.3219999999972,
+        "block_translation_m": 0.0020642562102707054,
+        "block_rotation_deg": -0.951992928584083,
+        "max_joint_motion_rad": 0.7021350679214047,
+        "peak_tip_tracking_error_m": 0.010343460532365702,
+        "peak_contact_phase_tracking_error_m": 0.005134220519318054,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 38.56000000000116,
+        "initial_pose": [
+          -0.02472419161336536,
+          -0.3458827949872708,
+          0.5007831380903162
+        ],
+        "final_pose": [
+          -0.02297478523023239,
+          -0.3447870162649483,
+          0.48416772703082067
+        ]
+      },
+      {
+        "rule": [
+          3,
+          0.14,
+          0.28,
+          0.0012
+        ],
+        "observation_before": [
+          -0.022860261312606194,
+          -0.3447689356538266,
+          0.4835425554575368
+        ],
+        "observation_after": [
+          -0.023137172240859608,
+          -0.3449321809632776,
+          0.47492426974170143
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9791697329997725,
+        "final_overlap": 0.9936122259672061,
+        "success": true,
+        "tip_contact_steps": 75,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 41.510000000004766,
+        "block_translation_m": 0.000239866336501324,
+        "block_rotation_deg": -0.5072632635531219,
+        "max_joint_motion_rad": 0.6514902802859877,
+        "peak_tip_tracking_error_m": 0.00919867130898299,
+        "peak_contact_phase_tracking_error_m": 0.005136835690256114,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 44.68000000000864,
+        "initial_pose": [
+          -0.02297478523023239,
+          -0.3447870162649483,
+          0.48416772703082067
+        ],
+        "final_pose": [
+          -0.023143104145604807,
+          -0.3449579098052429,
+          0.47531431290740694
+        ]
+      },
+      {
+        "rule": [
+          6,
+          0.14,
+          0.28,
+          0.0006
+        ],
+        "observation_before": [
+          -0.023137172240859608,
+          -0.3449321809632776,
+          0.47492426974170143
+        ],
+        "observation_after": [
+          -0.022977302201134885,
+          -0.34507318846092594,
+          0.47143057003086447
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9936122259672061,
+        "final_overlap": 0.9969082878084154,
+        "success": true,
+        "tip_contact_steps": 41,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 47.670000000012294,
+        "block_translation_m": 0.000216229579357784,
+        "block_rotation_deg": -0.2162342792739531,
+        "max_joint_motion_rad": 0.8728788301259618,
+        "peak_tip_tracking_error_m": 0.013841711336343423,
+        "peak_contact_phase_tracking_error_m": 0.005170838799089805,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 50.80000000001612,
+        "initial_pose": [
+          -0.023143104145604807,
+          -0.3449579098052429,
+          0.47531431290740694
+        ],
+        "final_pose": [
+          -0.022985262613255127,
+          -0.3451056977670488,
+          0.47154031277839953
+        ]
+      }
+    ],
+    "observation_errors": [
+      [
+        1.6340844614534792e-05,
+        1.1515627321712074e-06
+      ],
+      [
+        8.951409520172733e-06,
+        0.00035709630980440554
+      ],
+      [
+        7.583643727540332e-05,
+        0.00015509752514561437
+      ],
+      [
+        1.1202769312594798e-05,
+        0.0009457328568537315
+      ],
+      [
+        6.64597412351171e-05,
+        0.0010098243733310253
+      ],
+      [
+        0.00011594238313483649,
+        0.0006251715732838448
+      ],
+      [
+        2.6403802809072168e-05,
+        0.00039004316570551145
+      ],
+      [
+        3.346973477209112e-05,
+        0.00010974274753505764
+      ]
+    ]
+  },
+  {
+    "case": "05 / Offset and reverse yaw",
+    "start_pose": [
+      0.036,
+      -0.343,
+      0.75
+    ],
+    "goal_pose": [
+      -0.056,
+      -0.434,
+      -0.43
+    ],
+    "initial_overlap": 0.0,
+    "final_overlap": 0.9967351444037897,
+    "passed_95": true,
+    "passed_99": true,
+    "simulation_seconds": 56.9200000000236,
+    "camera_final_overlap": 0.9976898116257001,
+    "bilateral_pen_contact_ticks": 28040,
+    "pen_tip_peak_slip_mm": 2.0517436770270976,
+    "completed_pushes": 9,
+    "stop_reason": "camera overlap threshold",
+    "steps": [
+      {
+        "rule": [
+          3,
+          0.71,
+          0.0,
+          0.044
+        ],
+        "observation_before": [
+          0.03599390283429511,
+          -0.3429881216735333,
+          0.7499721284220565
+        ],
+        "observation_after": [
+          0.007319174022635103,
+          -0.3712712750609998,
+          0.629143598712065
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.0,
+        "final_overlap": 0.0,
+        "success": false,
+        "tip_contact_steps": 296,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 8.326672684688674e-17,
+        "first_contact_s": 4.2719999999997516,
+        "block_translation_m": 0.04040332906737571,
+        "block_rotation_deg": -6.838400084898505,
+        "max_joint_motion_rad": 1.287561446755437,
+        "peak_tip_tracking_error_m": 0.021190323528975492,
+        "peak_contact_phase_tracking_error_m": 0.005222984261986757,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 7.959999999999345,
+        "initial_pose": [
+          0.035998186438955346,
+          -0.3429980532761533,
+          0.7500000000000013
+        ],
+        "final_pose": [
+          0.007253950773110652,
+          -0.3713916778371886,
+          0.6306474029498627
+        ]
+      },
+      {
+        "rule": [
+          3,
+          0.71,
+          0.0,
+          0.044
+        ],
+        "observation_before": [
+          0.007319174022635103,
+          -0.3712712750609998,
+          0.629143598712065
+        ],
+        "observation_after": [
+          -0.022837793140112073,
+          -0.39898443427169006,
+          0.503298499535825
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.0,
+        "final_overlap": 0.11601923104276002,
+        "success": false,
+        "tip_contact_steps": 299,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 10.39400000000014,
+        "block_translation_m": 0.040811273655496576,
+        "block_rotation_deg": -7.32291711252364,
+        "max_joint_motion_rad": 0.6613698049679675,
+        "peak_tip_tracking_error_m": 0.008456749517143933,
+        "peak_contact_phase_tracking_error_m": 0.005242011716618806,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 14.080000000001371,
+        "initial_pose": [
+          0.007253950773110652,
+          -0.3713916778371886,
+          0.6306474029498627
+        ],
+        "final_pose": [
+          -0.022787351183560643,
+          -0.39901558476817733,
+          0.5028383884856891
+        ]
+      },
+      {
+        "rule": [
+          3,
+          0.71,
+          0.28,
+          0.044
+        ],
+        "observation_before": [
+          -0.022837793140112073,
+          -0.39898443427169006,
+          0.503298499535825
+        ],
+        "observation_after": [
+          -0.04864127952426926,
+          -0.42305929405967996,
+          0.25888279051999885
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.11601923104276002,
+        "final_overlap": 0.3611498035791137,
+        "success": false,
+        "tip_contact_steps": 305,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 16.512000000001727,
+        "block_translation_m": 0.03522664924325016,
+        "block_rotation_deg": -14.035561714699517,
+        "max_joint_motion_rad": 0.6910432556958195,
+        "peak_tip_tracking_error_m": 0.008272933423945288,
+        "peak_contact_phase_tracking_error_m": 0.0052483167568865546,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 20.199999999999683,
+        "initial_pose": [
+          -0.022787351183560643,
+          -0.39901558476817733,
+          0.5028383884856891
+        ],
+        "final_pose": [
+          -0.04853460416114208,
+          -0.4230571275850475,
+          0.2578716241973215
+        ]
+      },
+      {
+        "rule": [
+          3,
+          0.29,
+          0.28,
+          0.044
+        ],
+        "observation_before": [
+          -0.04864127952426926,
+          -0.42305929405967996,
+          0.25888279051999885
+        ],
+        "observation_after": [
+          -0.05906813942860591,
+          -0.42794580061503923,
+          -0.19723421787735568
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.3611498035791137,
+        "final_overlap": 0.7447400612788714,
+        "success": false,
+        "tip_contact_steps": 287,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 22.631999999998335,
+        "block_translation_m": 0.011587808888823254,
+        "block_rotation_deg": -26.083459168912725,
+        "max_joint_motion_rad": 0.6102873632891147,
+        "peak_tip_tracking_error_m": 0.007114055619276191,
+        "peak_contact_phase_tracking_error_m": 0.005263534359216228,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 26.31999999999629,
+        "initial_pose": [
+          -0.04853460416114208,
+          -0.4230571275850475,
+          0.2578716241973215
+        ],
+        "final_pose": [
+          -0.059069562630429784,
+          -0.4278833025605612,
+          -0.19737061860970934
+        ]
+      },
+      {
+        "rule": [
+          6,
+          0.14,
+          0.28,
+          0.02
+        ],
+        "observation_before": [
+          -0.05906813942860591,
+          -0.42794580061503923,
+          -0.19723421787735568
+        ],
+        "observation_after": [
+          -0.05937282661667057,
+          -0.4386926577315298,
+          -0.39044441739075403
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.7447400612788714,
+        "final_overlap": 0.8522000336701223,
+        "success": false,
+        "tip_contact_steps": 220,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 28.879999999994872,
+        "block_translation_m": 0.010820340232675188,
+        "block_rotation_deg": -11.117186138046225,
+        "max_joint_motion_rad": 0.9731179165548456,
+        "peak_tip_tracking_error_m": 0.012370347780432393,
+        "peak_contact_phase_tracking_error_m": 0.005131899810854904,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 32.43999999999368,
+        "initial_pose": [
+          -0.059069562630429784,
+          -0.4278833025605612,
+          -0.19737061860970934
+        ],
+        "final_pose": [
+          -0.05932150720275968,
+          -0.4387007092129582,
+          -0.3914021202756888
+        ]
+      },
+      {
+        "rule": [
+          2,
+          0.14,
+          0.0,
+          0.007
+        ],
+        "observation_before": [
+          -0.05937282661667057,
+          -0.4386926577315298,
+          -0.39044441739075403
+        ],
+        "observation_after": [
+          -0.054904573017411445,
+          -0.4333880092414537,
+          -0.42691857198261474
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.8522000336701223,
+        "final_overlap": 0.960486611439109,
+        "success": false,
+        "tip_contact_steps": 206,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 35.16999999999702,
+        "block_translation_m": 0.006903618965064414,
+        "block_rotation_deg": -2.036679047540786,
+        "max_joint_motion_rad": 0.5634524967492439,
+        "peak_tip_tracking_error_m": 0.007135382285380119,
+        "peak_contact_phase_tracking_error_m": 0.005070366604344996,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 38.56000000000116,
+        "initial_pose": [
+          -0.05932150720275968,
+          -0.4387007092129582,
+          -0.3914021202756888
+        ],
+        "final_pose": [
+          -0.05491692191741364,
+          -0.4333847348639879,
+          -0.42694887546165766
+        ]
+      },
+      {
+        "rule": [
+          6,
+          0.29,
+          -0.28,
+          0.0012
+        ],
+        "observation_before": [
+          -0.054904573017411445,
+          -0.4333880092414537,
+          -0.42691857198261474
+        ],
+        "observation_after": [
+          -0.055161082816929025,
+          -0.43408144949175487,
+          -0.4345024490877786
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.960486611439109,
+        "final_overlap": 0.9817368408746647,
+        "success": false,
+        "tip_contact_steps": 81,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 41.494000000004746,
+        "block_translation_m": 0.0007434805687324782,
+        "block_rotation_deg": -0.45278281988565267,
+        "max_joint_motion_rad": 1.0268727545366716,
+        "peak_tip_tracking_error_m": 0.01278795358435538,
+        "peak_contact_phase_tracking_error_m": 0.00512665992085588,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 44.68000000000864,
+        "initial_pose": [
+          -0.05491692191741364,
+          -0.4333847348639879,
+          -0.42694887546165766
+        ],
+        "final_pose": [
+          -0.055181412795571136,
+          -0.4340795786820177,
+          -0.43485142646512676
+        ]
+      },
+      {
+        "rule": [
+          5,
+          0.71,
+          0.28,
+          0.0006
+        ],
+        "observation_before": [
+          -0.055161082816929025,
+          -0.43408144949175487,
+          -0.4345024490877786
+        ],
+        "observation_after": [
+          -0.05577342007033664,
+          -0.43374485747928915,
+          -0.429278416279313
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9817368408746647,
+        "final_overlap": 0.9897421715606365,
+        "success": false,
+        "tip_contact_steps": 65,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 47.65600000001228,
+        "block_translation_m": 0.0006637182443789567,
+        "block_rotation_deg": 0.3098911957538643,
+        "max_joint_motion_rad": 0.8319611177125219,
+        "peak_tip_tracking_error_m": 0.01012239591095649,
+        "peak_contact_phase_tracking_error_m": 0.005105128027079291,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 50.80000000001612,
+        "initial_pose": [
+          -0.055181412795571136,
+          -0.4340795786820177,
+          -0.43485142646512676
+        ],
+        "final_pose": [
+          -0.055759593323892964,
+          -0.4337536504927014,
+          -0.42944280477627955
+        ]
+      },
+      {
+        "rule": [
+          6,
+          0.29,
+          -0.28,
+          0.0006
+        ],
+        "observation_before": [
+          -0.05577342007033664,
+          -0.43374485747928915,
+          -0.429278416279313
+        ],
+        "observation_after": [
+          -0.055903134364887225,
+          -0.43401321481165017,
+          -0.43192394616872243
+        ],
+        "formal_pushes": 1,
+        "initial_overlap": 0.9897421715606365,
+        "final_overlap": 0.9967351444037897,
+        "success": true,
+        "tip_contact_steps": 55,
+        "unintended_contact_steps": 0,
+        "precontact_displacement_m": 0.0,
+        "first_contact_s": 53.784000000019766,
+        "block_translation_m": 0.00029741799430830606,
+        "block_rotation_deg": -0.1872326764999006,
+        "max_joint_motion_rad": 0.9941540527855263,
+        "peak_tip_tracking_error_m": 0.012343967903159763,
+        "peak_contact_phase_tracking_error_m": 0.005126364558841263,
+        "withdrawn_and_settled": true,
+        "simulation_seconds": 56.9200000000236,
+        "initial_pose": [
+          -0.055759593323892964,
+          -0.4337536504927014,
+          -0.42944280477627955
+        ],
+        "final_pose": [
+          -0.0558597074882279,
+          -0.4340337123027325,
+          -0.43271063144852423
+        ]
+      }
+    ],
+    "observation_errors": [
+      [
+        0.00013693392856597772,
+        0.0015038042377976124
+      ],
+      [
+        5.928527989425476e-05,
+        0.0004601110501358807
+      ],
+      [
+        0.00010669736037339066,
+        0.001011166322677337
+      ],
+      [
+        6.251425690971151e-05,
+        0.00013640073235365868
+      ],
+      [
+        5.1947171216040283e-05,
+        0.0009577028849347968
+      ],
+      [
+        1.2775636150616002e-05,
+        3.030347904292574e-05
+      ],
+      [
+        2.041587521174227e-05,
+        0.0003489773773481808
+      ],
+      [
+        1.6385847615741467e-05,
+        0.0001643884969665388
+      ],
+      [
+        4.8021253180810064e-05,
+        0.000786685279801802
+      ]
+    ]
+  }
+]

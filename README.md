@@ -35,6 +35,8 @@ motors in any of the four supported run modes.
 
 笛卡尔点动和定点旋转切换使用当前实测姿态，不会为了切模式自动回零。默认活动窗、MuJoCo 静态可达范围和实际点动扫掠见[逆运动学扫掠复验](docs/ik-sweep-mujoco.md)。
 
+MuJoCo 末端是可开合的双指平行夹爪。夹持、抬升和释放自由物块的离线演示见[双指夹爪抓取仿真](docs/gripper-mujoco.md)。
+
 ## 对外调用：关节、运动学与 Open-RUA 接入
 
 - **本地 MCP（stdio）**：[DeepArm MCP](docs/deeparm-mcp.md) 提供关节状态、关节目标、正解和逆解，默认接独立的 CPU MuJoCo 仿真。Open-RUA、整臂网页仿真及 LeRobot `sim` 入口也默认用 MuJoCo。显式设置 `DEEPARM_SIM_ENGINE=lightweight` 可用于轻量自检。

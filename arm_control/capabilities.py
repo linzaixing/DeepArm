@@ -12,10 +12,29 @@ from .kinematics import ARM_JOINT_NAMES, BASE_FRAME, TOOL_FRAME, URDF_PATH, Deep
 from .protocol import ARM_MOTOR_LIMITS
 from .safety import JointLimit, SafetyLimiter, default_limits
 from .mujoco_arm import create_sim_arm
+from .motion import CONTROL_HZ, FEEDBACK_MAX_AGE_S, STANDARD_MOTION
 
 ARM_IDS = tuple(range(1, 6))
 GRIPPER_ID = 6
-FEEDBACK_MAX_AGE_S = .25
+
+
+def submit_joint_command(backend, targets):
+    """Validate and submit an absolute batch in the selected backend's frame."""
+    batch = {}
+    for mid, position in targets:
+        if type(mid) is not int or mid not in backend.limiter:
+            return {"accepted": False, "code": "UNKNOWN_JOINT"}
+        if mid in batch:
+            return {"accepted": False, "code": "DUPLICATE_JOINT", "joint_id": mid}
+        if not _finite(position):
+            return {"accepted": False, "code": "INVALID_POSITION", "joint_id": mid}
+        batch[mid] = float(position)
+    if not batch:
+        return {"accepted": False, "code": "EMPTY_TARGETS"}
+    code, rejected_id = backend.submit_position_targets(batch, FEEDBACK_MAX_AGE_S)
+    if code != "ACCEPTED":
+        return {"accepted": False, "code": code, "joint_id": rejected_id}
+    return {"accepted": True, "code": code, "targets": _targets(batch.items())}
 
 
 class JointBackend(Protocol):
@@ -35,9 +54,10 @@ class JointBackend(Protocol):
 
 
 class ArmCapabilities:
-    def __init__(self, backend: JointBackend, kinematics=None):
+    def __init__(self, backend: JointBackend, kinematics=None, *, arm_frame='urdf'):
         self.backend = backend
         self.kinematics = kinematics
+        self.arm_frame = arm_frame
 
     def joint_status(self, joint_ids=None):
         """Read feedback in the command frame: URDF for the arm, motor for the gripper."""
@@ -47,8 +67,13 @@ class ArmCapabilities:
         if len(set(ids)) != len(ids):
             return {"ok": False, "code": "DUPLICATE_JOINT"}
         rows = []
-        samples = self.backend.joint_samples(ids)
-        now = getattr(self.backend, "feedback_clock", time.monotonic)()
+        read_batch = getattr(self.backend, 'motion_sample_batch', None)
+        if read_batch is None:
+            samples = self.backend.joint_samples(ids)
+            now = getattr(self.backend, "feedback_clock", time.monotonic)()
+            motion = None
+        else:
+            samples, now, motion = read_batch(ids)
         for mid in ids:
             feedback, stamp, target, issues = samples[mid]
             limit = self.backend.limiter.limit_of(mid)
@@ -57,31 +82,46 @@ class ArmCapabilities:
                      and not issues and _finite(feedback.get("position_rad")))
             row = {key: feedback.get(key) if valid and _finite(feedback.get(key)) else None
                    for key in ("position_rad", "velocity_rad_s", "torque_nm", "temperature_c")}
-            rows.append({"id": mid, "frame": "motor" if mid == GRIPPER_ID else "urdf", **row,
+            rows.append({"id": mid, "frame": "motor" if mid == GRIPPER_ID else self.arm_frame, **row,
                          "target_rad": target if _finite(target) else None, "feedback_valid": bool(valid),
                          "feedback_age_s": age, "feedback_timestamp_unix_s": None if stamp is None else stamp[0],
                          "faults": feedback.get("faults") if stamp is not None else None, "issues": issues,
                          "limits_rad": [limit.pos_min, limit.pos_max], "max_velocity_rad_s": limit.max_vel})
-        return {"ok": True, "hardware": not self.backend.is_simulator,
-                "enabled": self.backend.is_enabled, "joints": rows}
+        result = {"ok": True, "hardware": not self.backend.is_simulator,
+                  "enabled": self.backend.is_enabled, "joints": rows}
+        if motion is not None:
+            if not all(row['feedback_valid'] and row['velocity_rad_s'] is not None for row in rows):
+                motion = {**motion, 'settled_duration_s': 0., 'stop_confirmed': None}
+                if motion['state'] == 'settled':
+                    motion['state'] = 'executing'
+            result['motion'] = motion
+        return result
+
+    def motion_status(self, ids=None):
+        return self.backend.motion_status(ids)
+
+    def cancel_motion(self):
+        cancel = getattr(self.backend, 'cancel_motion', None)
+        code = cancel() if cancel is not None else 'UNSUPPORTED'
+        return {'accepted': code == 'CANCELLED', 'code': code}
+
+    def advance_until_settled(self, ids, max_ticks, *, after_tick=None):
+        """Drive a stepped controller to a measured stop, or report timeout."""
+        if type(max_ticks) is not int or max_ticks < 1:
+            raise ValueError('max_ticks must be a positive integer')
+        ids = tuple(ids)
+        if not ids or len(set(ids)) != len(ids) or any(mid not in self.backend.limiter for mid in ids):
+            raise ValueError('Expected unique controlled joints')
+        for _ in range(max_ticks):
+            self.backend.advance(1, after_tick=after_tick)
+            status = self.motion_status(ids)
+            if status['stop_confirmed'] or status['state'] == 'faulted':
+                return status
+        return {**status, 'timed_out': True}
 
     def joint_command(self, targets: Iterable[tuple[int, float]]):
         """Submit finite, absolute positions without interpreting application goals."""
-        batch = {}
-        for mid, position in targets:
-            if type(mid) is not int or mid not in self.backend.limiter:
-                return {"accepted": False, "code": "UNKNOWN_JOINT"}
-            if mid in batch:
-                return {"accepted": False, "code": "DUPLICATE_JOINT", "joint_id": mid}
-            if not _finite(position):
-                return {"accepted": False, "code": "INVALID_POSITION", "joint_id": mid}
-            batch[mid] = float(position)
-        if not batch:
-            return {"accepted": False, "code": "EMPTY_TARGETS"}
-        code, rejected_id = self.backend.submit_position_targets(batch, FEEDBACK_MAX_AGE_S)
-        if code != "ACCEPTED":
-            return {"accepted": False, "code": code, "joint_id": rejected_id}
-        return {"accepted": True, "code": code, "targets": _targets(batch.items())}
+        return submit_joint_command(self.backend, targets)
 
     def forward_kinematics(self, angles_rad):
         if self.kinematics is None:
@@ -127,25 +167,41 @@ def _targets(items):
     return [{"id": mid, "position_rad": float(value)} for mid, value in items]
 
 
-@contextmanager
-def simulation_capabilities():
-    """Own an isolated simulator; no hardware connection or application state."""
+def build_simulation_capabilities(*, stepped=False, profile=STANDARD_MOTION, engine=None, scene_setup=None):
+    """Build and enable a simulation with the shared reference and tracking profile."""
     limits = default_limits(ARM_IDS)
     kin = DeepArmKinematics(URDF_PATH, target_frame_name=TOOL_FRAME, joint_names=ARM_JOINT_NAMES,
                             soft_limits={name: (lim.pos_min, lim.pos_max) for name, lim in zip(ARM_JOINT_NAMES, limits)})
     for name, lim in zip(ARM_JOINT_NAMES, limits):
         lim.pos_min, lim.pos_max = kin.limits[name]
+        if lim.mid == 2:
+            lim.max_vel = profile.shoulder_velocity
     lo, hi = ARM_MOTOR_LIMITS[GRIPPER_ID]
-    limits.append(JointLimit(GRIPPER_ID, "gripper", lo, hi, relative_window=False, multi_turn=False))
-    backend = create_sim_arm(limits)
+    limits.append(JointLimit(GRIPPER_ID, "gripper", lo, hi, max_step=.08, max_vel=profile.gripper_velocity,
+                             relative_window=False, multi_turn=False))
+    backend = create_sim_arm(limits, loop_hz=CONTROL_HZ, stepped=stepped, engine=engine, scene_setup=scene_setup,
+                             reference_acceleration=profile.acceleration(lim.mid for lim in limits))
     try:
-        backend.enable(settle=.05, verbose=False)
+        backend.enable(kd=profile.arm_kd if backend.engine == 'mujoco' else 1.,
+                       settle=0. if stepped else .05, verbose=False)
+        if profile.gripper_gains is not None:
+            backend.set_gains(GRIPPER_ID, *profile.gripper_gains)
         caps = ArmCapabilities(backend, kin)
         deadline = time.monotonic() + .5
         while time.monotonic() < deadline:
             if all(row["feedback_valid"] for row in caps.joint_status()["joints"]):
-                break
+                return caps
             time.sleep(.01)
+        raise RuntimeError('Simulation did not publish healthy initial feedback')
+    except BaseException:
+        backend.disable()
+        raise
+
+
+@contextmanager
+def simulation_capabilities(**options):
+    caps = build_simulation_capabilities(**options)
+    try:
         yield caps
     finally:
-        backend.disable()
+        caps.backend.disable()

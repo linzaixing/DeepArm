@@ -2,9 +2,6 @@
 
 import math
 
-OPEN_RUA_MUJOCO_ACCELERATION = {1: 2., 2: 2., 3: 2., 4: 2., 5: 2., 6: 8.}
-
-
 class JointReference:
     """Trapezoidal scalar progress along a joint-space segment, including triangular moves."""
 

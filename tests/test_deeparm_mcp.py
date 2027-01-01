@@ -17,7 +17,7 @@ class DeepArmMcpTests(unittest.IsolatedAsyncioTestCase):
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
             await client.initialize()
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            self.assertEqual(set(tools), {"joint_status", "joint_command", "forward_kinematics", "inverse_kinematics"})
+            self.assertEqual(set(tools), {"joint_status", "joint_command", "forward_kinematics", "inverse_kinematics", "cancel_motion"})
             for read_tool in ("joint_status", "forward_kinematics", "inverse_kinematics"):
                 self.assertTrue(tools[read_tool].annotations.readOnlyHint)
 
@@ -59,3 +59,5 @@ class DeepArmMcpTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(unreachable["converged"])
             self.assertGreater(unreachable["position_error_m"], .5)
             self.assertNotIn("targets", unreachable)
+            self.assertTrue((await call("cancel_motion"))["accepted"])
+            self.assertEqual((await call("joint_status"))["motion"]["state"], "cancelled")

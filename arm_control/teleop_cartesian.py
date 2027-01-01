@@ -132,9 +132,7 @@ else:
 # 默认配置
 # --------------------------------------------------------------------------
 #: 末端工具坐标系名（URDF 内）
-#: ⚠️ 该 URDF 的末端是「等效替换」（见文件头注释）：A3 的 EL05 末端电机与夹爪
-#: 和 ID5 腕部机体是刚性一体的，URDF 里只保留 `fifth_Link` 这一个**可见**末端 link
-#: （夹爪 jaw.stl 是它的第二个 visual）。
+#: ID5 腕部和工具参考系不因两指滑动而移动，两指关节不参与臂的逆解。
 #: 工具点用 URDF 末尾那个隐藏的 `tool_tcp`（无 mesh / 无质量），位姿与 v1.0.4
 #: 所用的 `a3_gripper_jaw` 帧一致（相对 `fifth_Link`：xyz=(-0.001, +0.049, 0)、
 #: rpy=(-1.5708, 0, 0)）⇒ 笛卡尔遥操作的行为与 v1.0.4 完全相同。
@@ -335,7 +333,13 @@ class CartesianSolver:
             self._load_error = "URDF 不存在：{}".format(self.urdf_path)
             return
         try:
+            from arm_control.kinematics import GRIPPER_JOINT, GRIPPER_ROD_JOINTS, GRIPPER_SLIDE_JOINTS
+
             model = pin.buildModelFromUrdf(self.urdf_path)
+            finger_ids = [model.getJointId(name) for name in (GRIPPER_JOINT, *GRIPPER_SLIDE_JOINTS, *GRIPPER_ROD_JOINTS)
+                          if model.existJointName(name)]
+            if finger_ids:
+                model = pin.buildReducedModel(model, finger_ids, pin.neutral(model))
         except Exception as exc:  # noqa: BLE001
             self._load_error = "加载 URDF 失败：{}".format(exc)
             return

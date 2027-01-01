@@ -178,6 +178,7 @@ class RcmPhysicsTests(unittest.IsolatedAsyncioTestCase):
     async def test_pitch_moves_about_the_captured_tip_for_the_entire_sweep(self):
         import numpy as np
         from arm_control.kinematics import _rotvec_from_matrix
+        from arm_control.mujoco_arm import GRIPPER_PAD_GEOMS
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(web, "CART_BB_DIR", Path(tmp)):
             m = web.ArmWebManager()
@@ -194,18 +195,12 @@ class RcmPhysicsTests(unittest.IsolatedAsyncioTestCase):
                 await m.set_rcm_mode(True)
                 self.assertTrue(m._rcm_mode)
                 pivot = np.asarray(m._rcm_pivot)
-                jaw = arm.model.body("sim_jaw").id
-                wrist = arm.model.body("fifth_Link").id
-                geom = next(g for g in range(arm.model.ngeom) if arm.model.geom_bodyid[g] == jaw)
-                mesh = arm.model.geom_dataid[geom]
-                i = arm.model.mesh_vertadr[mesh]
-                vertices = arm.model.mesh_vert[i:i + arm.model.mesh_vertnum[mesh]]
-                world = vertices @ arm.data.geom_xmat[geom].reshape(3, 3).T + arm.data.geom_xpos[geom]
-                basis = arm.data.xmat[wrist].reshape(3, 3)
-                local = (world - arm.data.xpos[wrist]) @ basis
-                ends = local[local[:, 1] <= local[:, 1].min() + .001]
-                center = (ends.max(axis=0) + ends.min(axis=0)) / 2
-                np.testing.assert_allclose(pivot, arm.data.xpos[wrist] + basis @ center, atol=1e-5)
+                ends = []
+                for name in GRIPPER_PAD_GEOMS:
+                    geom = arm.model.geom(name).id
+                    forward = arm.data.geom_xmat[geom].reshape(3, 3)[:, 2]
+                    ends.append(arm.data.geom_xpos[geom] + arm.model.geom_size[geom, 2] * forward)
+                np.testing.assert_allclose(pivot, np.mean(ends, axis=0), atol=1e-5)
                 tip = arm.model.body("gripper_tip").id
                 r0 = arm.data.xmat[tip].reshape(3, 3).copy()
                 drift, angles = [], []

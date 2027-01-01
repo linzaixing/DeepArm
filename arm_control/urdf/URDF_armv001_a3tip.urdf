@@ -44,8 +44,9 @@
   · EL05 末端电机那 0.657 kg **仍计入质量**：实机上它是 ID6 夹爪的驱动电机、
     确实存在，这里只删掉它的渲染网格；若连质量一起删，ID3/ID5 的重力前馈
     会严重低估。
-  · 夹爪开合（ID6）不建模：开合对 ID2/ID3 的重力力矩影响 ≤0.06 N·m，
-    且 ID6 不参与重力补偿映射。
+  · 原始 A3 夹爪网格拆为固定导轨和两根可移动爪指，保留腕部安装面和原爪尖中心。
+    ID6 曲柄通过两根铰接连杆拉动爪指。仿真在连杆端与滑块销之间闭合运动链。
+    行程和摩擦用于仿真，ID6 不参与真机重力补偿映射。
   · 末端相机、线缆、紧固件的质量仍**未计入**，真实 ID3 重力需求可能比本文件更大。
   · URDF 惯量是厂商标称理论值 + 合并近似，最终必须用 `arm_control.gravity` 的
     静态辨识（StaticGravityIdentifier）以实机力矩反馈重新标定。
@@ -398,25 +399,25 @@
   </joint>
   <!-- ======================================================================
        第五轴（ID5）：fifth_Link —— 实机 ID5 腕部机体（渲染里的"6 号电机"）。
-       A3 的 EL05 电机 + 夹爪与它刚性一体，本文件只保留第五轴这一个末端 link。
+       A3 的 EL05 电机留在腕部惯量中；两个爪指各自有滑动关节。
        ====================================================================== -->
   <link
     name="fifth_Link">
     <inertial>
-      <!-- 合并惯量 = 原 fifth_Link(0.37) + 原 a3_l6_motor(0.657292)
-           + 原 a3_gripper_jaw(0.05)，以本 link 的坐标系为基准（并行轴定理） -->
+      <!-- 从原合并惯量扣除张开位置的两指、转轴和连杆。
+           夹爪张开时的末端合计质量、质心与惯量保持原值。 -->
       <origin
-        xyz="0.000379122 -0.034707921 -0.000140295"
+        xyz="0.0004576015486 -0.0293170434776 -0.0002216098835"
         rpy="0 0 0" />
       <mass
-        value="1.077292" />
+        value="1.019292" />
       <inertia
-        ixx="0.002524054"
-        ixy="0.000018047"
-        ixz="-0.000014035"
-        iyy="0.000745614"
-        iyz="0.000007687"
-        izz="0.002976356" />
+        ixx="0.0019341663714699"
+        ixy="0.000026055918774253"
+        ixz="-0.000013480751140196"
+        iyy="0.00051029633195295"
+        iyz="-0.0000010719560545085"
+        izz="0.0021974557192423" />
     </inertial>
     <!-- 本体（原 fifth_Link.STL） -->
     <visual>
@@ -442,33 +443,15 @@
           filename="meshes/fifth_Link.STL" />
       </geometry>
     </collision>
-    <!-- 夹爪（原厂 jaw.stl。在 el_a3.urdf 里它与 el05_l6.stl 同挂 l5_l6_urdf_asm、
-         同一 visual origin，轴向 z∈[-0.2095,-0.106] 紧接电机 z∈[-0.106,0]）：
-         本文件删掉 EL05 电机那段（长 0.106 m）后，把夹爪直接贴到腕部机体末端——
-         xyz = 原位置 (-0.001,-0.1625,0) 沿 -Y 平移 0.106 → (-0.001,-0.0565,0)，
-         rpy 仍取 +1.5708（A3 的 +Z 已旋到本臂 +Y，见上方第五轴说明）。 -->
-    <visual>
-      <origin
-        xyz="-0.001 -0.0565 0"
-        rpy="1.5708 0 0" />
-      <geometry>
-        <mesh
-          filename="meshes/jaw.stl" />
-      </geometry>
-      <material
-        name="orange">
-        <color
-          rgba="0.972549 0.529412 0.00392157 1" />
-      </material>
+    <!-- 导轨固定壳体：接原腕部 -Y 安装面（-87 mm）。 -->
+    <visual name="gripper_housing_visual">
+      <origin xyz="-0.001 -0.0565 0" rpy="1.5707963267948966 0 0" />
+      <geometry><mesh filename="meshes/jaw_guide.stl" /></geometry>
+      <material name="gripper_housing"><color rgba="0.21 0.24 0.27 1" /></material>
     </visual>
-    <collision>
-      <origin
-        xyz="-0.001 -0.0565 0"
-        rpy="1.5708 0 0" />
-      <geometry>
-        <mesh
-          filename="meshes/jaw.stl" />
-      </geometry>
+    <collision name="gripper_housing_collision">
+      <origin xyz="-0.001 -0.0565 0" rpy="1.5707963267948966 0 0" />
+      <geometry><mesh filename="meshes/jaw_guide.stl" /></geometry>
     </collision>
   </link>
   <joint
@@ -489,6 +472,111 @@
       upper="1.57"
       effort="14"
       velocity="32.9805" />
+  </joint>
+  <!-- ID6 电机输出轴；保留原电机壳体/腕部，不添加一个外置驱动器。
+       模型只表示旋转到滑动的传动比，不猜测被融合网格内的齿轮细节。 -->
+  <link name="gripper_rotor">
+    <inertial>
+      <mass value="0.006" />
+      <inertia ixx="0.000000362" ixy="0" ixz="0" iyy="0.000000675" iyz="0" izz="0.000000362" />
+    </inertial>
+    <visual name="gripper_rotor_visual">
+      <origin rpy="1.5707963267948966 0 0" />
+      <geometry><cylinder radius="0.015" length="0.007" /></geometry>
+      <material name="gripper_rotor"><color rgba="0.32 0.35 0.4 1" /></material>
+    </visual>
+    <visual name="gripper_crank_visual">
+      <origin xyz="0 -0.016 0" rpy="0 -0.55 0" />
+      <geometry><box size="0.064 0.005 0.007" /></geometry>
+      <material name="gripper_drive"><color rgba="0.82 0.71 0.32 1" /></material>
+    </visual>
+  </link>
+  <joint name="sim_gripper" type="revolute">
+    <origin xyz="-0.001 -0.087 0" />
+    <parent link="fifth_Link" />
+    <child link="gripper_rotor" />
+    <axis xyz="0 -1 0" />
+    <limit lower="0" upper="1.71" effort="0.88" velocity="2.4" />
+  </joint>
+  <!-- The two rods pivot on the opposite crank pins. In MuJoCo their 59 mm
+       free ends are connected to the matching pins on the sliders. -->
+  <link name="gripper_left_rod">
+    <inertial><origin xyz="0.0295 0 0" /><mass value="0.001" />
+      <inertia ixx="0.000000006" ixy="0" ixz="0" iyy="0.00000030" iyz="0" izz="0.00000030" /></inertial>
+    <visual name="gripper_left_rod_visual"><origin xyz="0.0295 0 0" />
+      <geometry><box size="0.059 0.005 0.006" /></geometry>
+      <material name="gripper_drive"><color rgba="0.82 0.71 0.32 1" /></material>
+    </visual>
+  </link>
+  <joint name="gripper_left_rod_joint" type="revolute">
+    <origin xyz="-0.0251494734007554 -0.016 -0.0154192732534544" rpy="0 3.406006586724184 0" />
+    <parent link="gripper_rotor" /><child link="gripper_left_rod" /><axis xyz="0 -1 0" />
+    <limit lower="-2.6" upper="0.6" effort="1" velocity="7" />
+  </joint>
+  <link name="gripper_right_rod">
+    <inertial><origin xyz="0.0295 0 0" /><mass value="0.001" />
+      <inertia ixx="0.000000006" ixy="0" ixz="0" iyy="0.00000030" iyz="0" izz="0.00000030" /></inertial>
+    <visual name="gripper_right_rod_visual"><origin xyz="0.0295 0 0" />
+      <geometry><box size="0.059 0.005 0.006" /></geometry>
+      <material name="gripper_drive"><color rgba="0.82 0.71 0.32 1" /></material>
+    </visual>
+  </link>
+  <joint name="gripper_right_rod_joint" type="revolute">
+    <origin xyz="0.0251494734007554 -0.016 0.0154192732534544" rpy="0 0.264413933134391 0" />
+    <parent link="gripper_rotor" /><child link="gripper_right_rod" /><axis xyz="0 -1 0" />
+    <limit lower="-2.6" upper="0.6" effort="1" velocity="7" />
+  </joint>
+  <!-- 原 A3 爪指轮廓来自同一网格，沿原导轨对称平移，每指最大行程约 46.4 mm。
+       碰撞用靠近原夹持平面的窄接触面，模拟对工件的接触，不改可见轮廓。 -->
+  <link name="gripper_left_finger">
+    <inertial>
+      <origin xyz="-0.06388375 0.00149601 0.07909848" />
+      <mass value="0.025" />
+      <inertia ixx="0.0000124546875" ixy="0" ixz="0" iyy="0.000001875" iyz="0" izz="0.0000119296875" />
+    </inertial>
+    <visual name="gripper_left_shank_visual">
+      <geometry><mesh filename="meshes/jaw_left.stl" /></geometry>
+      <material name="gripper_finger"><color rgba="0.97 0.53 0.06 1" /></material>
+    </visual>
+    <collision name="gripper_left_shank">
+      <geometry><mesh filename="meshes/jaw_left.stl" /></geometry>
+    </collision>
+    <collision name="gripper_left_pad">
+      <origin xyz="-0.0515 0.006786 0.12025" />
+      <geometry><box size="0.006 0.010 0.0275" /></geometry>
+    </collision>
+  </link>
+  <joint name="gripper_left_slide" type="prismatic">
+    <origin xyz="-0.001 -0.0565 0" rpy="1.5707963267948966 0 0" />
+    <parent link="fifth_Link" />
+    <child link="gripper_left_finger" />
+    <axis xyz="1 0 0" />
+    <limit lower="0" upper="0.0465" effort="16" velocity="0.15" />
+  </joint>
+  <link name="gripper_right_finger">
+    <inertial>
+      <origin xyz="0.06388357 0.00149385 0.07909903" />
+      <mass value="0.025" />
+      <inertia ixx="0.0000124546875" ixy="0" ixz="0" iyy="0.000001875" iyz="0" izz="0.0000119296875" />
+    </inertial>
+    <visual name="gripper_right_shank_visual">
+      <geometry><mesh filename="meshes/jaw_right.stl" /></geometry>
+      <material name="gripper_finger"><color rgba="0.97 0.53 0.06 1" /></material>
+    </visual>
+    <collision name="gripper_right_shank">
+      <geometry><mesh filename="meshes/jaw_right.stl" /></geometry>
+    </collision>
+    <collision name="gripper_right_pad">
+      <origin xyz="0.0515 0.006786 0.12025" />
+      <geometry><box size="0.006 0.010 0.0275" /></geometry>
+    </collision>
+  </link>
+  <joint name="gripper_right_slide" type="prismatic">
+    <origin xyz="-0.001 -0.0565 0" rpy="1.5707963267948966 0 0" />
+    <parent link="fifth_Link" />
+    <child link="gripper_right_finger" />
+    <axis xyz="-1 0 0" />
+    <limit lower="0" upper="0.0465" effort="16" velocity="0.15" />
   </joint>
   <!-- ======================================================================
        工具坐标系 `tool_tcp` —— **无 mesh、无质量**的纯参考系，渲染不可见。
@@ -514,8 +602,7 @@
     <child
       link="tool_tcp" />
   </joint>
-  <!-- Midpoint of the two distal faces of the jaw mesh at its neutral opening.
-       Independent of the legacy tool_tcp and of the approximate jaw actuator. -->
+  <!-- Midpoint of the distal pad faces, independent of opening and of the legacy tool_tcp. -->
   <link name="gripper_tip" />
   <joint name="gripper_tip_joint" type="fixed">
     <origin xyz="-0.001 -0.190500 0.006786" rpy="-1.5708 0 0" />

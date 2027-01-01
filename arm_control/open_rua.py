@@ -36,21 +36,13 @@ from uni_robot_agent.services.environment.service import EnvironmentService
 from uni_robot_agent.services.environment.snapshots import CameraFrame, CapturedObservation
 from uni_robot_agent.services.hosting import create_app, serve
 
-from .capabilities import ARM_IDS, GRIPPER_ID, ArmCapabilities
-from .joint_reference import OPEN_RUA_MUJOCO_ACCELERATION
-from .kinematics import ARM_JOINT_NAMES, TOOL_FRAME, URDF_PATH, DeepArmKinematics
-from .mujoco_arm import create_sim_arm
-from .protocol import ARM_MOTOR_LIMITS
-from .safety import JointLimit, default_limits
+from .capabilities import ARM_IDS, GRIPPER_ID, ArmCapabilities, build_simulation_capabilities
+from .kinematics import ARM_JOINT_NAMES, TOOL_FRAME, DeepArmKinematics
+from .motion import CONTROL_HZ, MotionSession
 from .sim_arm import SimArm
 
-GRIPPER_SPEEDUP = 4.0
-CONTROL_HZ = 100.0
 POSE_POSITION_TOL_M = 0.003
 POSE_ORIENTATION_TOL_RAD = 0.02
-STOP_VELOCITY_TOL_RAD_S = 0.01
-STOP_POSITION_TOL_RAD = 0.025
-STOP_WINDOW_TICKS = 15
 
 
 def _clamp01(value: float) -> float:
@@ -90,37 +82,8 @@ def _wxyz_to_mat(quat: tuple[float, float, float, float]) -> np.ndarray:
 
 
 def _build_simulation() -> tuple[SimArm, DeepArmKinematics, ArmCapabilities]:
-    limits = default_limits(ARM_IDS)
-    kin = DeepArmKinematics(
-        URDF_PATH,
-        target_frame_name=TOOL_FRAME,
-        joint_names=ARM_JOINT_NAMES,
-        soft_limits={name: (lim.pos_min, lim.pos_max) for name, lim in zip(ARM_JOINT_NAMES, limits)},
-    )
-    for name, lim in zip(ARM_JOINT_NAMES, limits):
-        lim.pos_min, lim.pos_max = kin.limits[name]
-    lo, hi = ARM_MOTOR_LIMITS[GRIPPER_ID]
-    limits.append(JointLimit(
-        GRIPPER_ID,
-        "gripper",
-        lo,
-        hi,
-        max_step=0.02 * GRIPPER_SPEEDUP,
-        max_vel=0.5 * GRIPPER_SPEEDUP,
-        relative_window=False,
-        multi_turn=False,
-    ))
-    sim = create_sim_arm(limits, loop_hz=CONTROL_HZ, stepped=True,
-                         reference_acceleration=OPEN_RUA_MUJOCO_ACCELERATION)
-    caps = ArmCapabilities(sim, kin)
-    try:
-        sim.enable(kd=4.0 if sim.engine == "mujoco" else 1.0, settle=0.0, verbose=False)
-        if not all(row["feedback_valid"] for row in caps.joint_status()["joints"]):
-            raise RuntimeError("DeepArm simulation did not publish valid initial feedback")
-    except BaseException:
-        sim.disable()
-        raise
-    return sim, kin, caps
+    caps = build_simulation_capabilities(stepped=True)
+    return caps.backend, caps.kinematics, caps
 
 
 class DeepArmEnvironmentBackend:
@@ -194,10 +157,8 @@ class DeepArmEnvironmentBackend:
             },
         )
         self.sim, self.kinematics, self.capabilities = _build_simulation()
-        self._settled_ticks = 0
-        self._previous_settled_sample = self._at_rest_at_goal()
         self.description.metadata["simulation_engine"] = self.sim.engine
-        self.description.metadata["stop_window_s"] = STOP_WINDOW_TICKS / CONTROL_HZ
+        self.description.metadata["stop_window_s"] = MotionSession.settle_window_s
         self._render_mesh = self.sim.engine == "mujoco" and bool(
             os.getenv("DISPLAY") or os.getenv("MUJOCO_GL") in {"egl", "osmesa"} or os.name == "nt")
         self.description.metadata["observation_rendering"] = "mujoco_mesh" if self._render_mesh else "schematic"
@@ -254,26 +215,9 @@ class DeepArmEnvironmentBackend:
                           **self._motion_evidence()},
             )
 
-    def _at_rest_at_goal(self) -> bool:
-        rows = self.capabilities.joint_status()["joints"]
-        for row in rows:
-            target = row["target_rad"]
-            applied = self.sim.limiter.last_command(row["id"])
-            if (not row["feedback_valid"] or row["velocity_rad_s"] is None
-                    or abs(row["velocity_rad_s"]) > STOP_VELOCITY_TOL_RAD_S
-                    or target is None or applied is None or abs(applied - target) > 1e-9
-                    or abs(row["position_rad"] - target) > STOP_POSITION_TOL_RAD):
-                return False
-        return True
-
-    def _sample_settling(self) -> None:
-        settled = self._at_rest_at_goal()
-        self._settled_ticks = self._settled_ticks + 1 if settled and self._previous_settled_sample else 0
-        self._previous_settled_sample = settled
-
     def _motion_evidence(self) -> dict:
-        return {"settled_duration_s": self._settled_ticks / CONTROL_HZ,
-                "stop_confirmed": True if self._settled_ticks >= STOP_WINDOW_TICKS else None}
+        status = self.capabilities.motion_status()
+        return {"settled_duration_s": status["settled_duration_s"], "stop_confirmed": status["stop_confirmed"]}
 
     def _commit_and_advance(self, pairs: list[tuple[int, float]], *, extra_diag: dict[str, Any] | None = None) -> StepReceipt:
         with self._lock:
@@ -296,10 +240,7 @@ class DeepArmEnvironmentBackend:
             goals = self.sim.get_target()
             if any(goals[mid] != old_goals[mid] for mid in ARM_IDS):
                 self._last_pose_solution = None
-            if goals != old_goals:
-                self._settled_ticks = 0
-                self._previous_settled_sample = self._at_rest_at_goal()
-            self.sim.advance(self._step_ticks, after_tick=self._sample_settling)
+            self.sim.advance(self._step_ticks)
             self._native_steps += 1
             self._state_version += 1
             if self._native_steps >= self.description.max_episode_steps:
